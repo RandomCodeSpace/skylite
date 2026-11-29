@@ -1166,10 +1166,14 @@ func TestEnginePanicBreaksOnlyItsConnection(t *testing.T) {
 	if err := db.run("SELECT 1" + rep(" + 1", 999)); !errors.Is(err, ErrBroken) {
 		t.Fatalf("got %v, want ErrBroken", err)
 	}
-	for _, err := range []error{db.run("SELECT 1"), db.conn.Privileged(func(*sqlite3.Conn) error { return nil }), db.conn.Reset(context.Background()), db.conn.Close()} {
+	for _, err := range []error{db.run("SELECT 1"), db.conn.Privileged(func(*sqlite3.Conn) error { return nil }), db.conn.Reset(context.Background())} {
 		if !errors.Is(err, ErrBroken) {
 			t.Fatalf("after the panic: got %v, want ErrBroken", err)
 		}
+	}
+	// ncruces frees the instance without running SQLite once its stack is lost.
+	if err := db.conn.Close(); err != nil {
+		t.Fatalf("closing after the panic: %v", err)
 	}
 	other.mustRun(t, "SELECT 1")
 }

@@ -247,8 +247,8 @@ func TestStopDuringAnotherUpload(t *testing.T) {
 // write and a checkpoint, and a newly opened connection reads, with every
 // result checked against the oracle"; decision 6 as amended, a panic
 // outside the commit path discards just the connection, even a VFS panic
-// inside sqlite3_exec, after which SQLite cannot close it
-// (TestExperimentPanickedConnectionKeepsLocks). Also covers Limits and size,
+// inside sqlite3_exec, after which SQLite does not close it
+// (TestExperimentPanickedConnectionClosesWithoutSQLite). Also covers Limits and size,
 // "Each connection's memory ceiling is set": exceeding it panics in ncruces.
 // Every wait for a lock is bounded by the busy timeout, so leaked locks fail
 // by assertion.

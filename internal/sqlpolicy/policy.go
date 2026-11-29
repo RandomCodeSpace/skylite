@@ -371,9 +371,10 @@ func (c *Conn) Reset(ctx context.Context) error {
 	return err
 }
 
-// Close closes the connection. After ErrBroken, SQLite may be unable to
-// close it, and its files are then released only when Go finalizes them,
-// which does not release its locks; see the record.
+// Close closes the connection. After ErrBroken from a panic that left the
+// engine's stack moved, ncruces frees the instance without running SQLite,
+// which closes its files and releases its locks. A Close that fails leaves
+// them held; see the record.
 func (c *Conn) Close() (err error) {
 	defer func() {
 		if r := recover(); r != nil {
