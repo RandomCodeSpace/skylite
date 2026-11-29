@@ -526,14 +526,13 @@ func TestExperimentTruncateCheckpoint(t *testing.T) {
 }
 
 // Experiment: decision 6, whether discarding a connection after a panic
-// releases its locks, for the case where it does not, with ncruces v0.37.0
-// on Linux. A panic in a VFS call unwinds through sqlite3_exec, whose
-// statement ncruces does not track, so the connection cannot be closed; and
-// its shared-memory locks are OFD locks that the mapping of the -shm file
-// keeps alive. Another connection then cannot write. So the engine stops
-// the database when a panicked connection does not close cleanly; the cases
-// that do close are in TestPanicOutsideTheCommitPath.
-func TestExperimentPanickedConnectionKeepsLocks(t *testing.T) {
+// releases its locks, with ncruces v0.38.1 on Linux. A panic in a VFS call
+// unwinds through sqlite3_exec and leaves the instance's stack pointer moved,
+// so Close does not run SQLite: it closes the instance, as release does,
+// which closes its files and unmaps the -shm file whose mapping keeps the
+// OFD locks alive. Another connection can then write. Before v0.38, Close
+// failed here and the connection kept its locks until the engine released it.
+func TestExperimentPanickedConnectionClosesWithoutSQLite(t *testing.T) {
 	v := newRecVFS(t, 1024)
 	c, path := openRec(t, v, "FULL")
 	mustExec(t, c, "CREATE TABLE t(x); INSERT INTO t SELECT randomblob(900) FROM generate_series(1, 100)")
@@ -563,10 +562,10 @@ func TestExperimentPanickedConnectionKeepsLocks(t *testing.T) {
 	for s := range c.Stmts() {
 		_ = s.Close()
 	}
-	if err := c.Close(); err == nil {
-		t.Fatal("the panicked connection closed; the engine could discard it alone")
+	if err := c.Close(); err != nil {
+		t.Fatalf("closing the panicked connection: %v", err)
 	}
-	if err := other.Exec("INSERT INTO t VALUES (1)"); !errors.Is(err, sqlite3.BUSY) {
-		t.Fatalf("another connection's write after the panic: %v, want BUSY from the leaked write lock", err)
+	if err := other.Exec("INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatalf("another connection's write after the close: %v, want its locks released", err)
 	}
 }

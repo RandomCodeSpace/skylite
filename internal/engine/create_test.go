@@ -13,7 +13,7 @@ import (
 	"sync"
 	"testing"
 
-	_ "github.com/ncruces/go-sqlite3/driver" // the SQLite engine of record 0004, v0.37.0
+	_ "github.com/ncruces/go-sqlite3/driver" // the SQLite engine of record 0004, v0.38.1
 
 	"github.com/RandomCodeSpace/skylite/internal/format"
 	"github.com/RandomCodeSpace/skylite/internal/storage"

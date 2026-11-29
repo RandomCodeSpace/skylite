@@ -638,10 +638,11 @@ func closeQuietly(db *sqlite3.Conn) (ok bool) {
 // it, alive until it goes. It reports whether it freed db; db must not be
 // used again.
 //
-// shortcut: ncruces v0.37.0 has no API to drop an instance, so release
-// reaches the connection's unexported wrapper by reflection and calls its
-// Close; the broken-connection tests fail if an upgrade changes that, and
-// release then reports false, which stops the leader as before.
+// shortcut: ncruces v0.38.1 drops an instance in Close only when a panic
+// moved its stack, and has no API to drop one otherwise, so release reaches
+// the connection's unexported wrapper by reflection and calls its Close; the
+// broken-connection tests fail if an upgrade changes that, and release then
+// reports false, which stops the leader as before.
 func release(db *sqlite3.Conn) (ok bool) {
 	defer func() {
 		if recover() != nil {
