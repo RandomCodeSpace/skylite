@@ -1,6 +1,6 @@
 ---
 title: JDBC driver
-description: Connect a Java application to skylite with JDBC, Hibernate or Spring Data JPA. Build and install, connection URL, tokens, Spring Boot settings, transactions, and errors and retries.
+description: Connect a Java application to skylite with JDBC, Hibernate or Spring Data JPA. Installing from Maven Central, connection URL, tokens, Spring Boot settings, transactions, and errors and retries.
 weight: 50
 navgroup: guides
 status: current
@@ -8,33 +8,24 @@ status: current
 
 The JDBC driver (`io.github.randomcodespace:skylite-jdbc`) talks to the server over HTTPS and needs Java 21 or later. A Hibernate dialect (`io.github.randomcodespace:skylite-hibernate`) comes with it. Both are tested against a real `skylite serve` on every pull request, including a 33-test Spring Data JPA acceptance suite through HikariCP and Hibernate.
 
-## Build and install
+## Install
 
-The driver and the dialect are not published to any Maven repository yet. Build them from a clone and install them into your local Maven repository, or into your organisation's repository manager:
-
-```sh
-git clone https://github.com/RandomCodeSpace/skylite.git
-cd skylite
-mvn -q -f clients/java/driver/pom.xml install -DskipTests
-mvn -q -f clients/java/hibernate/pom.xml install -DskipTests
-```
-
-Leave out `-DskipTests` to run the tests as well; the driver's integration tests build the server, so they need Go.
-
-Both have version `0.0.0-SNAPSHOT`:
+Both are published to Maven Central, signed, at the version of each server release from 0.0.7 on. Use the version of the server you run:
 
 ```xml
 <dependency>
   <groupId>io.github.randomcodespace</groupId>
   <artifactId>skylite-jdbc</artifactId>
-  <version>0.0.0-SNAPSHOT</version>
+  <version>0.0.7</version>
 </dependency>
 <dependency>
   <groupId>io.github.randomcodespace</groupId>
   <artifactId>skylite-hibernate</artifactId>
-  <version>0.0.0-SNAPSHOT</version>
+  <version>0.0.7</version>
 </dependency>
 ```
+
+To build them from a clone instead, run `mvn -q -f clients/java/driver/pom.xml install -DskipTests` and the same for `clients/java/hibernate`; they then have version `0.0.0-SNAPSHOT`. Leave out `-DskipTests` to run the tests as well; the driver's integration tests build the server, so they need Go.
 
 The driver's only runtime dependency is `jackson-core` 3. The dialect depends on Hibernate ORM's community dialects, which are LGPL-2.1-or-later; the driver does not.
 

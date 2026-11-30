@@ -46,8 +46,9 @@ only), a Kubernetes cluster, a service mesh or ingress, a real Entra ID tenant
 as token issuer, driver failover across several pods, and a 24-hour soak.
 
 Releases are signed binaries; there is no container image or Helm chart, and none
-is planned. Maven artifacts are not published (build the Java driver with
-`mvn install`). See the
+is planned. The JDBC driver and the Hibernate dialect are on Maven Central as
+`io.github.randomcodespace:skylite-jdbc` and `skylite-hibernate`, at the
+server's release version. See the
 [roadmap](https://randomcodespace.github.io/skylite/docs/roadmap/).
 
 ## Quick start
