@@ -17,6 +17,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,6 +26,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify the annotated tag, its version and that main contains it
+        id: tag
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -32,13 +35,17 @@ jobs:
           test "$(git cat-file -t "refs/tags/$TAG")" = tag
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Require a passing CI run of the tagged commit on main
+      # Java acceptance tests the JDBC driver and the dialect that maven.yml publishes.
+      - name: Require passing CI and Java acceptance runs of the tagged commit on main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success&per_page=100" --jq '.workflow_runs | length')"
-          test "$passed" -gt 0 || { echo "no passing push CI run for $GITHUB_SHA" >&2; exit 1; }
+          for wf in ci.yml java-acceptance.yml; do
+            passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?head_sha=$GITHUB_SHA&event=push&status=success&per_page=100" --jq '.workflow_runs | length')"
+            test "$passed" -gt 0 || { echo "no passing push $wf run for $GITHUB_SHA" >&2; exit 1; }
+          done
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -88,3 +95,18 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  maven:
+    name: Maven Central
+    needs: verify
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/maven.yml
+    with:
+      version: ${{ needs.verify.outputs.version }}
+    secrets:
+      OSS_NEXUS_USER: ${{ secrets.OSS_NEXUS_USER }}
+      OSS_NEXUS_PASS: ${{ secrets.OSS_NEXUS_PASS }}
+      MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+      MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}

@@ -8,7 +8,9 @@
   <artifactId>skylite-jdbc</artifactId>
   <version>0.0.0-SNAPSHOT</version>
   <name>skylite JDBC driver</name>
-  <description>JDBC driver for skylite over its HTTPS protocol (ADR 0005).</description>
+  <description>JDBC driver for skylite over its HTTPS protocol.</description>
+
+  <url>https://github.com/RandomCodeSpace/skylite</url>
 
   <licenses>
     <license>
@@ -16,6 +18,20 @@
       <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
     </license>
   </licenses>
+
+  <developers>
+    <developer>
+      <id>randomcodespace</id>
+      <name>RandomCodeSpace</name>
+      <url>https://github.com/RandomCodeSpace</url>
+    </developer>
+  </developers>
+
+  <scm>
+    <connection>scm:git:https://github.com/RandomCodeSpace/skylite.git</connection>
+    <developerConnection>scm:git:https://github.com/RandomCodeSpace/skylite.git</developerConnection>
+    <url>https://github.com/RandomCodeSpace/skylite</url>
+  </scm>
 
   <properties>
     <maven.compiler.release>21</maven.compiler.release>
@@ -147,4 +163,72 @@
       </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <!-- Maven Central: sources, javadoc and PGP signatures, uploaded by .github/workflows/maven.yml. -->
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <version>3.4.0</version>
+            <executions>
+              <execution>
+                <id>attach-sources</id>
+                <goals>
+                  <goal>jar-no-fork</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <version>3.12.0</version>
+            <executions>
+              <execution>
+                <id>attach-javadocs</id>
+                <goals>
+                  <goal>jar</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <version>3.2.8</version>
+            <configuration>
+              <!-- Reads the key and passphrase from MAVEN_GPG_KEY and MAVEN_GPG_PASSPHRASE; no gpg binary. -->
+              <signer>bc</signer>
+            </configuration>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals>
+                  <goal>sign</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+            <version>0.12.0</version>
+            <extensions>true</extensions>
+            <configuration>
+              <publishingServerId>central</publishingServerId>
+              <deploymentName>${project.artifactId} ${project.version}</deploymentName>
+              <!-- The workflow publishes or drops the validated deployment itself. -->
+              <autoPublish>false</autoPublish>
+              <waitUntil>VALIDATED</waitUntil>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

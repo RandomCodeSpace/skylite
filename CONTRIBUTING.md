@@ -85,6 +85,24 @@ skips, so `make test` and CI never run it.
 Pure-Go builds are a project requirement: skylite must not depend on cgo, and
 `CGO_ENABLED=0 go build ./...` must pass.
 
+## Releases
+
+A release is a signed, annotated tag `vX.Y.Z` on a commit of `main` whose
+push runs of CI and Java acceptance passed. The release workflow publishes the
+server binaries to GitHub and, through `.github/workflows/maven.yml`,
+`skylite-jdbc` and `skylite-hibernate` at the same version to Maven Central.
+Both artifacts are uploaded and validated before either is published; a
+version on Maven Central can never be removed or replaced.
+
+- Before a release that changes the Java build, run the Maven Central workflow
+  by hand from the Actions tab. That test run uploads both artifacts at
+  `0.0.0-dryrun.N`, waits until Maven Central validates them, and then drops
+  them, so nothing is published.
+- At most 4 releases a calendar month (UTC) are published to Maven Central.
+  The repository variable `MAVEN_MONTHLY_LIMIT` changes the cap. A release
+  over the cap still publishes its binaries; its Maven Central job fails and
+  publishes nothing.
+
 ## Documentation
 
 - Docs live in this repository under `docs/`.
