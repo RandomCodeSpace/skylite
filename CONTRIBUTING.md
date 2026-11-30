@@ -98,8 +98,10 @@ version on Maven Central can never be removed or replaced.
   by hand from the Actions tab. That test run uploads both artifacts at
   `0.0.0-dryrun.N`, waits until Maven Central validates them, and then drops
   them, so nothing is published.
-- At most 4 releases a calendar month (UTC) are published to Maven Central.
-  The repository variable `MAVEN_MONTHLY_LIMIT` changes the cap. A release
+- At most 3 releases a calendar month (UTC) are published to Maven Central;
+  each publishes two components, and Maven Central allows the namespace 7
+  releases, 1,000 files and 80 MB a month. The repository variable
+  `MAVEN_MONTHLY_LIMIT` changes the cap. A release
   over the cap still publishes its binaries; its Maven Central job fails and
   publishes nothing.
 

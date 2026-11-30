@@ -34,7 +34,7 @@ jobs:
   maven:
     name: Publish to Maven Central
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120 # two uploads of up to 30 minutes each, then up to 40 to publish
     permissions:
       contents: read
       actions: read # the monthly limit counts earlier release runs
@@ -43,20 +43,33 @@ jobs:
       VERSION: ${{ inputs.version || format('0.0.0-dryrun.{0}', github.run_number) }}
       CENTRAL: https://central.sonatype.com/api/v1/publisher
     steps:
+      - name: Refuse a real run without a version
+        if: env.DRY_RUN != 'true' && inputs.version == ''
+        run: |
+          echo "::error::a release run needs the version input"
+          exit 1
+
       # A published version cannot be removed, so publishing is capped per
-      # calendar month (UTC): MAVEN_MONTHLY_LIMIT, 4 when the variable is unset.
+      # calendar month (UTC): MAVEN_MONTHLY_LIMIT, 3 when the variable is unset.
+      # Each run publishes two components, and Maven Central allows the
+      # namespace 7 releases a month.
       - name: Enforce the monthly limit
         if: env.DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          LIMIT: ${{ vars.MAVEN_MONTHLY_LIMIT || '4' }}
+          LIMIT: ${{ vars.MAVEN_MONTHLY_LIMIT || '3' }}
         run: |
           since="$(date -u +%Y-%m-01)"
           published=0
-          for id in $(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
-              -f event=push -f created=">=$since" -f per_page=100 --jq '.workflow_runs[].id'); do
+          # A run counts once it started publishing, whatever its outcome; a
+          # failed API call fails the step rather than passing the cap.
+          runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
+            -f event=push -f created=">=$since" -f per_page=100 --jq '.workflow_runs[].id')"
+          for id in $runs; do
             n="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
-              --jq '[.jobs[] | select((.name | endswith("Publish to Maven Central")) and .conclusion == "success")] | length')"
+              --jq '[.jobs[] | select(.name | endswith("Publish to Maven Central"))
+                | select(any(.steps[]?; .name == "Publish both and wait until Maven Central has them"
+                  and (.conclusion == "success" or .conclusion == "failure" or .conclusion == "cancelled")))] | length')"
             published=$((published + n))
           done
           echo "$published of $LIMIT Maven Central releases published since $since"
@@ -89,10 +102,13 @@ jobs:
           for m in driver hibernate; do
             pom="clients/java/$m/pom.xml"
             mvn -B -ntp -f "$pom" org.codehaus.mojo:versions-maven-plugin:2.23.0:set -DnewVersion="$VERSION" -DgenerateBackupPoms=false
-            mvn -B -ntp -f "$pom" -P release -DskipTests -DskipITs deploy | tee "$RUNNER_TEMP/$m.log"
-            id="$(grep -oE 'Deployment [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' "$RUNNER_TEMP/$m.log" | head -1 | cut -d' ' -f2)"
+            rc=0
+            mvn -B -ntp -f "$pom" -P release -DskipTests -DskipITs deploy | tee "$RUNNER_TEMP/$m.log" || rc=$?
+            # Recorded even when validation failed or timed out, so the drop step removes it.
+            id="$(grep -oE 'Deployment [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' "$RUNNER_TEMP/$m.log" | head -1 | cut -d' ' -f2 || true)"
+            [ -z "$id" ] || echo "$id" >> "$RUNNER_TEMP/deployments"
+            [ "$rc" = 0 ] || exit "$rc"
             test -n "$id" || { echo "::error::no deployment ID in the $m upload log"; exit 1; }
-            echo "$id" >> "$RUNNER_TEMP/deployments"
           done
 
       - name: Publish both and wait until Maven Central has them
@@ -104,13 +120,16 @@ jobs:
           token="$(printf '%s:%s' "$MAVEN_USERNAME" "$MAVEN_PASSWORD" | base64 -w0)"
           echo "::add-mask::$token"
           mapfile -t ids < "$RUNNER_TEMP/deployments"
+          # From here on a deployment may be published, so the drop step stands aside.
+          touch "$RUNNER_TEMP/publishing"
           for id in "${ids[@]}"; do
-            curl -fsS -X POST -H "Authorization: Bearer $token" "$CENTRAL/deployment/$id"
+            curl -fsS --retry 5 --retry-all-errors -X POST -H "Authorization: Bearer $token" "$CENTRAL/deployment/$id"
           done
+          deadline=$((SECONDS + 2400))
           for id in "${ids[@]}"; do
             state=
-            for _ in $(seq 160); do
-              state="$(curl -fsS -X POST -H "Authorization: Bearer $token" "$CENTRAL/status?id=$id" | jq -r .deploymentState)"
+            while [ "$SECONDS" -lt "$deadline" ]; do
+              state="$(curl -fsS --retry 3 -X POST -H "Authorization: Bearer $token" "$CENTRAL/status?id=$id" | jq -r .deploymentState)" || state=unknown
               case $state in
                 PUBLISHED) break ;;
                 FAILED) echo "::error::deployment $id failed to publish"; exit 1 ;;
@@ -122,12 +141,16 @@ jobs:
           done
 
       - name: Drop the uploaded deployments
-        if: always() && (env.DRY_RUN == 'true' || failure())
+        if: always() && (env.DRY_RUN == 'true' || failure() || cancelled())
         env:
           MAVEN_USERNAME: ${{ secrets.OSS_NEXUS_USER }}
           MAVEN_PASSWORD: ${{ secrets.OSS_NEXUS_PASS }}
         run: |
           test -f "$RUNNER_TEMP/deployments" || exit 0
+          if [ -f "$RUNNER_TEMP/publishing" ]; then
+            echo "::warning::publishing had started; check https://central.sonatype.com/publishing/deployments by hand"
+            exit 0
+          fi
           token="$(printf '%s:%s' "$MAVEN_USERNAME" "$MAVEN_PASSWORD" | base64 -w0)"
           echo "::add-mask::$token"
           status=0
