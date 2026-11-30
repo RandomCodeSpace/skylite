@@ -144,14 +144,7 @@ Run it from the directory that holds `token`. The [Go driver guide](/docs/go-dri
 
 ## 5. Connect from Java
 
-The JDBC driver is not published to a Maven repository. Build and install it into your local repository from a clone:
-
-```sh
-git clone https://github.com/RandomCodeSpace/skylite.git
-mvn -q -f skylite/clients/java/driver/pom.xml install -DskipTests
-```
-
-Then depend on `io.github.randomcodespace:skylite-jdbc:0.0.0-SNAPSHOT`, or put its jar and its one dependency, `jackson-core` 3, on the class path:
+Depend on `io.github.randomcodespace:skylite-jdbc` from Maven Central, at the version of your server release (0.0.7 or later), or put its jar and its one dependency, `jackson-core` 3, on the class path:
 
 ```java
 import java.sql.Connection;
