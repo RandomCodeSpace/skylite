@@ -4,6 +4,8 @@ description: How skylite stores, leads, reads and secures its databases, and how
 weight: 20
 status: design
 navgroup: project
+sitemap:
+  disable: true
 ---
 
 This page describes skylite's design. Most of it is built; the [roadmap](/docs/roadmap/) lists what is not. The storage engine exists as a library package: database creation, paged reads, the leader's commit path, takeover, compaction, retirement, garbage collection and follower snapshots. The server leads the databases it is configured for through it, compaction included, serves stateless reads on leaders and opt-in followers, runs autocommit writes and transactions on leader-owned write channels and read-only transactions on leader-owned read-only channels, and forwards a request it cannot serve one hop to the pod that serves it. The storage design rests on a durability test against an object-store emulator and on exploratory probes against in-memory models of storage, which is weaker evidence. Its SQLite-side mechanisms must pass the engine's own tests at the pinned versions before the design is relied on.

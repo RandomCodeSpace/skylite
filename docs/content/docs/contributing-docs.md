@@ -3,6 +3,8 @@ title: Contributing to docs
 description: Where the docs live, when to update them, and how to build them locally.
 weight: 60
 navgroup: project
+sitemap:
+  disable: true
 ---
 
 ## The docs live in the repository
