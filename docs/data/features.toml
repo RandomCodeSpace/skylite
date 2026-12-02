@@ -18,7 +18,7 @@ text = "A new leader reads pages from storage as it needs them; it does not down
 
 [[items]]
 title = "SQLite's SQL over HTTPS"
-text = "Statements and results are JSON over HTTP/1.1 or HTTP/2, so traffic passes through ingress and service meshes. The SQL engine is SQLite."
+text = "Statements and results are JSON over HTTP/1.1 or HTTP/2, with no raw TCP port to expose. The SQL engine is SQLite."
 
 [[items]]
 title = "Locked down by default"

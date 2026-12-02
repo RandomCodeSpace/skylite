@@ -404,7 +404,7 @@ a.card h3::after { content: " \2192"; color: var(--accent); }
   .docs { grid-template-columns: 16rem minmax(0, 1fr); padding-top: 2.5rem; }
   .docnav-narrow { display: none; }
   .docnav-wide { display: block; }
-  .docnav-wide .docnav, .toc nav {
+  .docnav-wide .docnav, .toc-inner {
     position: sticky; top: calc(var(--header-h) + 1.5rem);
     max-height: calc(100vh - var(--header-h) - 3rem); overflow-y: auto; overscroll-behavior: contain;
   }

@@ -39,10 +39,10 @@
   {{- $toc := .TableOfContents }}
   {{- if findRE "<li>" $toc 1 }}
   <aside class="toc" aria-label="On this page">
-    <nav>
+    <div class="toc-inner">
       <p class="toc-title">On this page</p>
       {{ $toc }}
-    </nav>
+    </div>
   </aside>
   {{- end }}
 </div>

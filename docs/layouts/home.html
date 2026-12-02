@@ -12,7 +12,7 @@
     </div>
     <div class="hero-text">
       <p class="lede">skylite runs SQLite on top of Azure Blob Storage, Amazon S3 or Google Cloud Storage. Every commit is stored in the bucket before it is acknowledged, so the server's own disk is only a cache and pods need no persistent volume. Applications connect over HTTPS with a Go <code>database/sql</code> driver, a JDBC driver, or plain HTTP.</p>
-      <p class="redmark"><strong>Beta.</strong> Interfaces can still change between releases. Releases are signed binaries for Linux and macOS; there is no container image.</p>
+      <p class="redmark"><strong>Beta.</strong> Interfaces can still change between releases. Releases are signed binaries for Linux and macOS; there is no container image. It has not yet run on a Kubernetes cluster or behind a service mesh.</p>
       <p class="actions">
         <a class="btn btn-primary" href="{{ $start.RelPermalink }}">Quick start</a>
         <a class="btn" href="{{ $how.RelPermalink }}">How it works</a>
@@ -43,7 +43,7 @@
     <div class="prose">
       <p>skylite suits services on Kubernetes that want a small relational database without running a stateful database tier or attaching persistent volumes to pods.</p>
       <p>Object storage is already durable, cheap and replicated, and it comes with the cloud's own authentication. skylite makes it the source of truth and keeps SQLite as the SQL engine, so the dialect is SQLite's own.</p>
-      <p>It is designed for databases of 10 to 100 GB. Reads scale by adding pods; writes to one database go through one leader, one transaction at a time.</p>
+      <p>Reads scale by adding pods; writes to one database go through one leader, one transaction at a time.</p>
     </div>
     <aside class="trade" aria-labelledby="trade-h">
       <h3 id="trade-h">The trade</h3>

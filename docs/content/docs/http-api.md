@@ -20,7 +20,7 @@ The Go and JDBC drivers speak this API for you. Use it directly from another lan
 | Method and path | Role | What it does |
 |---|---|---|
 | `PUT /v1/databases/{db}` | `admin` | Creates the database. Body `{}`. |
-| `GET /v1/databases/{db}` | `read` | Status from the leader: head `txn`, `epoch`, `sqlite_version`, `limits`. |
+| `GET /v1/databases/{db}` | `read` | Status from the leader: head `txn`, `epoch`, `sqlite_version`, `limits`. Never forwarded: other pods answer `503` `not_serving`. |
 | `POST /v1/databases/{db}/query` | `read` | Runs one pure read, without a channel. |
 | `POST /v1/databases/{db}/describe` | `read` | Returns a statement's columns and parameter names without running it. |
 | `POST /v1/databases/{db}/channels` | `write`, or `read` for read-only | Opens a channel for writes and transactions. |
@@ -29,7 +29,7 @@ The Go and JDBC drivers speak this API for you. Use it directly from another lan
 | `POST /v1/databases/{db}/channel/close` | `read` | Closes a channel. |
 | `POST /v1/databases/{db}/resolve` | `write` | Asks the leader for the outcome of a write whose channel was lost. |
 
-Any pod accepts any request. With a [peer listener](/docs/configuration/#peer) configured, a pod forwards what it cannot serve to the pod that can; without one, it answers `503` `not_serving`.
+Any pod accepts any request but `GET`, which only the leader answers. With a [peer listener](/docs/configuration/#peer) configured, a pod forwards what it cannot serve to the pod that can; without one, it answers `503` `not_serving`.
 
 ## Create a database
 
@@ -140,11 +140,11 @@ A transaction:
 
 Each line is one request body. Every answer's `done` carries `txn_state`: `open` while the transaction runs, `none` after it ends, and `aborted` after SQLite or a limit rolled it back, in which case every request but `rollback` is refused until a `rollback`.
 
-A transaction ends if idle for 30 seconds or open for 5 minutes. Writes to one database run one at a time; a request that waits more than 5 seconds for the write lock gets `busy` and can be sent again under a new `seq`.
+A transaction takes the write lock at `begin`, and ends if idle for 30 seconds or open for 5 minutes. Writes to one database run one at a time; a request that waits more than 5 seconds for the write lock gets `busy` and can be sent again under a new `seq`.
 
 ### Read-only channels
 
-Open with `{"mode":"read_only"}` and optionally `min_txn` for a transaction that reads one consistent snapshot without the write lock. It can be served by the leader or by a standby. Send `begin`, then `execute`, then `commit` or `rollback`, as on a write channel; a write in it is refused.
+Open with `{"mode":"read_only"}` and optionally `min_txn` for a transaction that reads one consistent snapshot without the write lock. It can be served by the leader or by a standby. Send `begin`, then `execute`, then `commit` or `rollback`; a write in it is refused. A read-only transaction ends 2 minutes after its `begin`.
 
 ### Closing, cancelling and resolving
 
