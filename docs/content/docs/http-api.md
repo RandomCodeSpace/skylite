@@ -144,7 +144,7 @@ A transaction takes the write lock at `begin`, and ends if idle for 30 seconds o
 
 ### Read-only channels
 
-Open with `{"mode":"read_only"}` and optionally `min_txn` for a transaction that reads one consistent snapshot without the write lock. It can be served by the leader or by a standby. Send `begin`, then `execute`, then `commit` or `rollback`; a write in it is refused. A read-only transaction ends 2 minutes after its `begin`.
+Open with `{"mode":"read_only"}` and optionally `min_txn` for a transaction that reads one consistent snapshot without the write lock. It can be served by the leader or by a standby. Send `begin`, then `execute`, then `commit` or `rollback`; a write in it is refused. A read-only transaction ends if idle for 30 seconds or open for 2 minutes.
 
 ### Closing, cancelling and resolving
 

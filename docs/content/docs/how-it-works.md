@@ -41,7 +41,7 @@ The Go and JDBC drivers resend a request whose answer was lost under the same se
 A write runs on a **channel**: a session on the leader that the client opens once and then sends numbered requests on. The numbers let the server recognise a resent request and return its recorded answer. A driver connection holds one channel, so you never manage them yourself unless you use the HTTP API.
 
 - Writes to one database run one at a time. A read-write transaction takes the database's write lock at its `begin` and holds it until it ends, even if it only reads. A writer that waits more than 5 seconds for the lock gets `busy`.
-- A read-write transaction ends if it is idle for 30 seconds or open for 5 minutes; a read-only transaction ends after 2 minutes. Keep transactions short.
+- A read-write transaction ends if it is idle for 30 seconds or open for 5 minutes; a read-only transaction if it is idle for 30 seconds or open for 2 minutes. Keep transactions short.
 - A **read-only transaction** runs on a read-only channel, on the leader or on a standby. Every statement in it reads the same snapshot, and it does not take the write lock. `@Transactional(readOnly = true)` in Spring and `sql.TxOptions{ReadOnly: true}` in Go use one.
 - `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` work inside a transaction. `BEGIN`, `COMMIT` and `ROLLBACK` in SQL are refused: transactions are started and ended through the driver, or the channel's `begin`, `commit` and `rollback` requests.
 
