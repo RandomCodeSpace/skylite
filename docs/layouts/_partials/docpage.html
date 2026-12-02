@@ -1,7 +1,6 @@
 {{- $markers := dict
-  "design" "Design direction. Not all of it is built yet; the roadmap says what is left."
-  "current" "Describes what exists today. skylite is beta."
-  "generated" "Generated from the current binary. skylite is beta."
+  "design" "Design record. For using skylite, start with the guides."
+  "generated" "Generated from the current binary."
 -}}
 <div class="wrap docs">
   <details class="docnav-narrow">
@@ -37,4 +36,13 @@
       {{- end }}{{ end }}
     </footer>
   </article>
+  {{- $toc := .TableOfContents }}
+  {{- if findRE "<li>" $toc 1 }}
+  <aside class="toc" aria-label="On this page">
+    <div class="toc-inner">
+      <p class="toc-title">On this page</p>
+      {{ $toc }}
+    </div>
+  </aside>
+  {{- end }}
 </div>
