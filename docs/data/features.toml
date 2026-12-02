@@ -1,0 +1,25 @@
+# "How it works" cards on the landing page. Present tense: describe only what is built.
+
+[[items]]
+title = "Commits go to object storage first"
+text = "Each commit is uploaded as one object, created only if absent. The client gets its answer after storage confirms the upload, so an acknowledged write survives the loss of any pod."
+
+[[items]]
+title = "One leader per database"
+text = "A lease object in storage picks the pod that takes writes. Other pods forward writes to it in one hop. Conditional writes in storage stop a stale leader from committing."
+
+[[items]]
+title = "Reads from any pod"
+text = "Standby pods follow the commit log and read pages from storage on demand, through a bounded local cache. Pass the last transaction number you saw as min_txn to read your own writes."
+
+[[items]]
+title = "Failover without a restore"
+text = "A new leader reads pages from storage as it needs them; it does not download the database. A graceful handover took 6 to 9 seconds on Azure; a crashed leader is replaced once its lease expires."
+
+[[items]]
+title = "SQLite's SQL over HTTPS"
+text = "Statements and results are JSON over HTTP/1.1 or HTTP/2, so traffic passes through ingress and service meshes. The SQL engine is SQLite."
+
+[[items]]
+title = "Locked down by default"
+text = "Every request carries an OIDC JWT. Rules grant admin, write or read per database. A SQL policy blocks extension loading and ATTACH, and statements have time and size limits."

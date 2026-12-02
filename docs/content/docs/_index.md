@@ -1,44 +1,42 @@
 ---
 title: Documentation
 linkTitle: Overview
-description: What skylite is, who it is for, what has been verified, and where to start.
-status: current
+description: What skylite is, when to use it, and where to start.
 listChildren: false
 ---
 
-skylite is a SQL database server whose only durable state is in object storage: Azure Blob Storage, Amazon S3, Google Cloud Storage, or a local directory for trials. It runs SQLite underneath, so the SQL dialect is SQLite's. Applications connect over HTTPS with a Go `database/sql` driver or a JDBC driver, and authenticate with OIDC JWT bearer tokens. A server keeps nothing on its own disk that it cannot lose, so it runs without a persistent volume.
+skylite is a SQL database server whose only durable state is in object storage: Azure Blob Storage, Amazon S3, Google Cloud Storage, or a local directory for trials. It runs SQLite underneath, so the SQL dialect is SQLite's. Applications connect over HTTPS with a Go `database/sql` driver, a JDBC driver, or the HTTP API directly, and authenticate with OIDC JWT bearer tokens. A server keeps nothing on its own disk that it cannot lose, so it runs without a persistent volume.
 
-## Who it is for
+## Start here
+
+| If you want to | Read |
+|---|---|
+| Run a server on your machine and connect to it | [Quick start](/docs/getting-started/) |
+| Understand writes, reads, transactions and failover | [How it works](/docs/how-it-works/) |
+| Connect a Go service, with `database/sql` or GORM | [Go driver](/docs/go-driver/) |
+| Connect a Java service, with JDBC, Hibernate or Spring Data JPA | [JDBC driver](/docs/jdbc-driver/) |
+| Call skylite from another language or a script | [HTTP API](/docs/http-api/) |
+| Store databases in Azure | [Azure Blob Storage](/docs/azure-blob/) |
+| Plan memory, disk and limits | [Sizing](/docs/sizing/) |
+| Run several servers, handle failover and errors | [Running in production](/docs/operations/) |
+| Look up a configuration key | [Configuration reference](/docs/configuration/) |
+
+## When to use it
 
 skylite suits services that want a small relational database without running a stateful database tier, and that can accept its trade-offs:
 
 - **Writes wait for object storage.** Every commit is uploaded and confirmed before it is acknowledged. Against a real Azure account that measured a median of about 17 ms per commit with one writer, and about 50 to 70 commits per second per database ([measurements](/docs/azure-blob/#performance)).
-- **One writer per database.** Each database has one leader at a time; writes and transactions run on it, one after another. Other servers can answer reads and take over when the leader stops.
+- **One writer per database.** Each database has one leader at a time; writes and transactions run on it, one after another. Other servers answer reads and take over when the leader stops.
 - **SQLite's SQL**, behind a server-side [SQL policy](/docs/server/#sql-policy) that limits what statements may do.
 
-## Status
+## Release and support
 
-skylite is **beta**. The current release is v0.0.3.
+skylite is beta: interfaces can still change between releases. The current release is v0.0.7.
 
-What exists and is tested on every pull request:
+- **Server:** signed `tar.gz` binaries for Linux and macOS on amd64 and arm64, with SBOMs and a Cosign signature. There is no container image or Helm chart.
+- **Go driver:** the package `github.com/RandomCodeSpace/skylite/driver`, in the main module.
+- **JDBC driver and Hibernate dialect:** `io.github.randomcodespace:skylite-jdbc` and `skylite-hibernate` on Maven Central, at the same version as the server.
 
-- The server: database creation, reads, autocommit writes, batches and transactions, read-only transactions, resolve of lost writes, leader election with fencing, failover, follower reads, and forwarding between servers.
-- The Go driver, through a GORM acceptance suite against a real server.
-- The JDBC driver and Hibernate dialect, through a 33-test Spring Data JPA acceptance suite against a real server.
-- The storage backends, against emulators: Azurite (Azure), RustFS (S3) and fake-gcs-server (Google Cloud Storage).
+Tested on every pull request: the server, the Go driver through a GORM suite, the JDBC driver and dialect through a Spring Data JPA suite, and each storage backend against an emulator. The Azure backend has also run against a real storage account, failover included. Not yet tested: Amazon S3 and Google Cloud Storage themselves, a Kubernetes cluster, a service mesh or ingress, and driver failover across several pods.
 
-Also verified by hand against a real Azure storage account: the Azure backend's integration tests and the GORM suite, authenticated with an Entra ID service principal, and a failover soak of three servers on one machine in which no acknowledged write was lost ([failover timings](/docs/operations/#failover)).
-
-Not verified yet: Amazon S3 and Google Cloud Storage themselves (emulators only), a Kubernetes cluster, a service mesh or ingress, a real Entra ID tenant as the token issuer for clients, driver failover across several pods, Azure workload and managed identity, and a 24-hour soak.
-
-Releases are signed binaries for Linux and macOS; there is no container image or Helm chart, and none is planned. The JDBC driver and the Hibernate dialect are published to Maven Central at the same version as each server release. The [roadmap](/docs/roadmap/) lists what is planned.
-
-## Where to start
-
-- [Quick start](/docs/getting-started/): download, verify, run on a local directory, connect from Go and Java.
-- [Azure Blob Storage](/docs/azure-blob/): account, container, permissions, credentials and measured performance.
-- [Sizing](/docs/sizing/) and [Running in production](/docs/operations/): memory, disk, several servers, failover, errors to handle.
-- [Go driver](/docs/go-driver/) and [JDBC driver](/docs/jdbc-driver/): connecting applications, GORM and Spring Boot.
-- [Configuration reference](/docs/configuration/): every key of the configuration file.
-
-The design records, architecture and roadmap are under **Design and project** in the menu.
+The design records, the architecture and the roadmap are under **Design and project** in the menu.
