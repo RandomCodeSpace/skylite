@@ -38,5 +38,3 @@ skylite is beta: interfaces can still change between releases. The current relea
 - **JDBC driver and Hibernate dialect:** `io.github.randomcodespace:skylite-jdbc` and `skylite-hibernate` on Maven Central, at the same version as the server.
 
 Tested on every pull request: the server, the Go driver through a GORM suite, the JDBC driver and dialect through a Spring Data JPA suite, and each storage backend against an emulator. The Azure backend has also run against a real storage account, failover included. Not yet tested: Amazon S3 and Google Cloud Storage themselves, a Kubernetes cluster, a service mesh or ingress, and driver failover across several pods.
-
-The design records, the architecture and the roadmap are under **Design and project** in the menu.

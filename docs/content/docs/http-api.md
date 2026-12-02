@@ -5,7 +5,7 @@ weight: 55
 navgroup: reference
 ---
 
-The Go and JDBC drivers speak this API for you. Use it directly from another language, from scripts, or to see what a driver sends. Every rule here is stated exactly, with every limit, in the [server reference](/docs/server/); the design behind it is [ADR 0005](/docs/decisions/0005-client-protocol/).
+The Go and JDBC drivers speak this API for you. Use it directly from another language, from scripts, or to see what a driver sends. Every rule here is stated exactly, with every limit, in the [server reference](/docs/server/).
 
 ## Basics
 
