@@ -16,7 +16,10 @@ import (
 // timeout, not when its context ends. Reads are not checked: the client
 // retries them, each attempt so bounded, until the context ends.
 func TestSilentService(t *testing.T) {
-	addr := storagetest.Silent(t, 200*time.Millisecond)
+	storagetest.Silent(t, checkSilentService)
+}
+
+func checkSilentService(t *testing.T, addr string) {
 	s, err := Open(context.Background(), Config{Bucket: "b", Endpoint: "http://" + addr})
 	if err != nil {
 		t.Fatal(err)

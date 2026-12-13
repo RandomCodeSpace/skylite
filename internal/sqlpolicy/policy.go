@@ -154,9 +154,9 @@ var ErrBroken = errors.New("sqlpolicy: connection unusable")
 // it. If the engine's set-up before Apply, such as PRAGMA journal_mode, ran
 // one, the schema was loaded there, outside Apply, and the engine must bound
 // and recover that set-up itself (record 0007, requirement 5). Otherwise
-// Apply's first statement loads it. Apply is interrupted when ctx ends, and a
-// panic in the engine is returned as an error, as in Run; the connection is
-// then unusable.
+// Apply loads it before setting the limits. Apply is interrupted when ctx ends,
+// and a panic in the engine is returned as an error, as in Run; the connection
+// is then unusable.
 func (p *Policy) Apply(ctx context.Context, c *sqlite3.Conn) (_ *Conn, err error) {
 	pc := &Conn{conn: c, limits: p.limits}
 	defer c.SetInterrupt(c.SetInterrupt(ctx))
@@ -178,22 +178,19 @@ func (p *Policy) Apply(ctx context.Context, c *sqlite3.Conn) (_ *Conn, err error
 			return nil, fmt.Errorf("sqlpolicy: db config %d is %t, want %t", cfg.op, got, cfg.want)
 		}
 	}
+	// PRAGMA function_list does not load the schema. Load it first under
+	// Apply's interrupt and panic handling, without resolving a user object.
+	if err := c.Exec("SELECT 1 FROM main.sqlite_schema LIMIT 0"); err != nil {
+		return nil, fmt.Errorf("sqlpolicy: schema: %w", err)
+	}
 	// The authorizer does not see the functions in the CHECK constraint or
 	// generated column of ALTER TABLE ADD COLUMN, and trusted_schema off
 	// stops only functions that are not innocuous. So every refused function,
 	// at every number of arguments, is replaced by one that is not innocuous
 	// and fails. The function list compiles to more instructions than a low
 	// MaxVDBEOps allows, so this comes before the limits.
-	type fn struct {
-		name string
-		narg int
-	}
-	var refused []fn
-	if err := rows(c, "SELECT DISTINCT name, narg FROM pragma_function_list", func(s *sqlite3.Stmt) {
-		if name := s.ColumnText(0); !allowedFunctions[name] && !alterFunctions[name] {
-			refused = append(refused, fn{name, s.ColumnInt(1)})
-		}
-	}); err != nil {
+	refused, err := refusedFuncs(c)
+	if err != nil {
 		return nil, fmt.Errorf("sqlpolicy: function list: %w", err)
 	}
 	l := p.limits
@@ -492,6 +489,49 @@ func run(stmt *sqlite3.Stmt, fn func(*sqlite3.Stmt) error) (err error) {
 		return stmt.Exec()
 	}
 	return fn(stmt)
+}
+
+type fnSig struct {
+	name string
+	narg int
+}
+
+// refusedFuncs lists the distinct (name, narg) pairs registered on c outside
+// allowedFunctions and alterFunctions. It queries PRAGMA function_list
+// directly and deduplicates in Go instead of using SELECT DISTINCT over the
+// pragma_function_list virtual table, avoiding the virtual-table cursor and
+// ephemeral B-tree allocation on every connection open.
+func refusedFuncs(c *sqlite3.Conn) ([]fnSig, error) {
+	s, _, err := c.Prepare("PRAGMA function_list")
+	if err != nil {
+		return nil, err
+	}
+	nameCol, nargCol := -1, -1
+	for i := range s.ColumnCount() {
+		switch s.ColumnName(i) {
+		case "name":
+			nameCol = i
+		case "narg":
+			nargCol = i
+		}
+	}
+	if nameCol < 0 || nargCol < 0 {
+		return nil, errors.Join(errors.New("unexpected columns"), s.Close())
+	}
+	refused := make([]fnSig, 0, 24)
+	seen := make(map[fnSig]struct{}, 24)
+	for s.Step() {
+		raw := s.ColumnRawText(nameCol)
+		if !allowedFunctions[string(raw)] && !alterFunctions[string(raw)] {
+			name := string(raw)
+			f := fnSig{name: name, narg: s.ColumnInt(nargCol)}
+			if _, ok := seen[f]; !ok {
+				seen[f] = struct{}{}
+				refused = append(refused, f)
+			}
+		}
+	}
+	return refused, errors.Join(s.Err(), s.Close())
 }
 
 // rows calls f for each row of sql.

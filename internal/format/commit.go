@@ -202,7 +202,7 @@ func EncodeCommit(w io.Writer, h CommitHeader, pgnos []uint32, pages io.Reader) 
 		tableCRC = crc32.Update(tableCRC, castagnoli, e[:])
 	}
 
-	bw := bufio.NewWriterSize(w, 64<<10)
+	bw := bufio.NewWriterSize(w, int(min(h.Size(), 64<<10)))
 	if _, err := bw.Write(h.encode(tableCRC)); err != nil {
 		return err
 	}

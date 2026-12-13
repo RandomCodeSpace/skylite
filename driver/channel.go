@@ -37,6 +37,9 @@ const (
 	// abandonLimit bounds the cancels and closes a Connector sends in the
 	// background at once.
 	abandonLimit = 8
+	// Leave room for other writers in the server's 16-waiter queue per
+	// database and principal. One writer executes at a time.
+	autocommitLimit = 8
 	// reissues bounds the reissues of a read-only statement of a transaction
 	// whose replay omits its rows.
 	reissues = 3
@@ -94,6 +97,19 @@ func (cn *conn) do(ctx context.Context, by time.Time, call *wire.Call, kind wire
 		dctx, cancel = context.WithCancel(ctx)
 	}
 	defer cancel()
+	// Queue before opening a channel or assigning a sequence number. Never
+	// queue a transaction behind writes that may be waiting for its lock.
+	if !cn.inTx && call.Op == wire.OpExecute {
+		select {
+		case cn.c.writes <- struct{}{}:
+			defer func() { <-cn.c.writes }()
+		case <-dctx.Done():
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, &Error{NotExecuted: true, Message: "timed out waiting to send an autocommit request"}
+		}
+	}
 	var body []byte
 	var last *wire.Error              // the last refusal, for the unknown outcome's error
 	n, sent, again := 0, false, false // again: a write resolve proved not committed was sent once more

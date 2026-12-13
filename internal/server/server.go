@@ -112,7 +112,8 @@ type Server struct {
 	// listener's in place of cfg.ProbeListen and cfg.Peer.Listen; tests set
 	// them to keep their ports bound.
 	probeLn, peerLn net.Listener
-	peer            *peer // nil without cfg.Peer
+	peer            *peer    // nil without cfg.Peer
+	metrics         *metrics // nil without a probe listener
 	cfg             Config
 	log             *slog.Logger
 	guard           *auth.Guard
@@ -265,7 +266,7 @@ const maxAzureKeyFile = 4096
 // azureStore wraps an azureblob.Store so closing the store closes the HTTP
 // transport's idle connections.
 type azureStore struct {
-	storage.Store
+	*azureblob.Store
 	close func()
 }
 
@@ -316,6 +317,9 @@ func openAzure(a *Azure) (storage.Store, error) {
 		return nil, errors.New("server: azure client: http.DefaultTransport is not an *http.Transport")
 	}
 	tr := dt.Clone()
+	// Reuse connections across retirement and resolution bursts. The
+	// default of two idle connections forces a new handshake for most reads.
+	tr.MaxIdleConnsPerHost = headerReadsPod
 	tr.IdleConnTimeout = azureIdleConnTimeout
 	tr.ResponseHeaderTimeout = storage.ResponseHeaderTimeout
 	// A redirect would resend a signed request, body included, elsewhere.
@@ -415,7 +419,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 				return fmt.Errorf("server: probe: %w", err)
 			}
 		}
-		probe := &http.Server{Handler: http.HandlerFunc(s.readyz), ReadHeaderTimeout: s.headerDeadline, IdleTimeout: s.idleTimeout, ErrorLog: slog.NewLogLogger(s.log.Handler(), slog.LevelWarn)}
+		probe := &http.Server{Handler: s.probes(), ReadHeaderTimeout: s.headerDeadline, WriteTimeout: s.responseDeadline, IdleTimeout: s.idleTimeout, ErrorLog: slog.NewLogLogger(s.log.Handler(), slog.LevelWarn)}
 		go func() { _ = probe.Serve(netutil.LimitListener(pln, probeConns)) }()
 		defer func() { _ = probe.Close() }()
 	}
@@ -507,6 +511,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 // ready while it leads, and the channel tables of its current leader and of
 // its follower's read-only channels, guarded by Server.chMu.
 type database struct {
+	name  string
 	loop  *office.Loop
 	tail  atomic.Pointer[engine.Leader]
 	chans *table
@@ -558,7 +563,7 @@ func (s *Server) addDatabases() error {
 		if err != nil {
 			return fmt.Errorf("server: database %s: %w", name, err)
 		}
-		s.dbs[name] = &database{loop: loop}
+		s.dbs[name] = &database{name: name, loop: loop}
 	}
 	return nil
 }
@@ -586,6 +591,19 @@ func (s *Server) startOffice() (stop func()) {
 	}
 }
 
+// blockedTail records the permanent failure once per leader, whether
+// a probe or a client request observes it first. A retryable compaction
+// keeps the pod ready.
+func (s *Server) blockedTail(d *database, l *engine.Leader, err error) bool {
+	if !errors.Is(err, engine.ErrTailBound) || errors.Is(err, engine.ErrRetry) {
+		return false
+	}
+	if d.tail.Swap(l) != l {
+		s.log.LogAttrs(context.Background(), slog.LevelError, "database cannot compact past its tail bound", slog.String("database", d.name))
+	}
+	return true
+}
+
 // ready reports whether this server serves any database, unless it is
 // shutting down or a leader is at a tail bound it cannot compact past.
 func (s *Server) ready() bool {
@@ -595,7 +613,7 @@ func (s *Server) ready() bool {
 	serves := false
 	for _, d := range s.dbs {
 		l, f := d.serving()
-		if l != nil && d.tail.Load() == l {
+		if l != nil && (d.tail.Load() == l || s.blockedTail(d, l, l.Admits())) {
 			return false
 		}
 		serves = serves || l != nil || f != nil && f.Fresh()
@@ -689,6 +707,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, hop bool) {
 			b.Reset()
 		}
 		_ = out.Error(ie)
+		e = ie
+	}
+	if s.metrics != nil {
+		s.metrics.observe(st, arrived, e)
 	}
 	if !started {
 		w.WriteHeader(status)
@@ -700,6 +722,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, hop bool) {
 // the response with status 200; until then, and for the terminal frame of
 // a response that has not started, they go to buf.
 type stream struct {
+	kind     wire.Kind
+	op       wire.Op
 	w        http.ResponseWriter
 	rc       *http.ResponseController
 	out      *wire.Writer
@@ -736,6 +760,7 @@ func (st *stream) Write(p []byte) (int, error) {
 // then.
 func (s *Server) handle(st *stream, r *http.Request, t *ticket, id string, log *slog.Logger, hop bool, arrived time.Time) (done *wire.Done, e *wire.Error, bodyRead bool) {
 	kind, db, e := wire.Route(r.Method, r.URL.EscapedPath())
+	st.kind = kind
 	if e != nil {
 		return nil, e, false
 	}
@@ -856,6 +881,7 @@ func (s *Server) handle(st *stream, r *http.Request, t *ticket, id string, log *
 	if e != nil {
 		return nil, e, true
 	}
+	st.op = req.Op
 	if budget > 0 && budget < s.statementTime.Milliseconds() && (req.TimeoutMS == 0 || budget < req.TimeoutMS) {
 		req.TimeoutMS = budget // the forwarding pod's budget only lowers the statement time
 	}

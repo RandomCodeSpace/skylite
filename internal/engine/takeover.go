@@ -84,8 +84,13 @@ func Takeover(ctx context.Context, st storage.Store, keys format.Keys, c Candida
 		return Office{}, nil, err
 	}
 	m := a.manifest()
-	if m.Epoch == math.MaxUint64 {
+	// Both the new epoch and the bump must fit the signed protocol
+	// numbers (ADR 0005, requirement 13). Check before taking the lease.
+	if m.Epoch >= math.MaxInt64 {
 		return Office{}, nil, fmt.Errorf("%w: epoch %d", ErrExhausted, m.Epoch)
+	}
+	if m.Txn >= maxTxn {
+		return Office{}, nil, fmt.Errorf("%w: transaction %d", ErrExhausted, m.Txn)
 	}
 	lease, err := acquireLease(ctx, st, keys, c, m.Epoch+1)
 	if err != nil {
@@ -173,10 +178,10 @@ func Takeover(ctx context.Context, st storage.Store, keys format.Keys, c Candida
 		if head < occupied {
 			return Office{}, nil, fmt.Errorf("%w: commit %d is occupied, but the walk ends at %d", ErrCorrupt, occupied, head)
 		}
-		switch head {
-		case 0:
+		switch {
+		case head == 0:
 			return Office{}, nil, fmt.Errorf("%w: database %x has no commit", ErrCorrupt, o.DB)
-		case math.MaxUint64:
+		case head >= maxTxn:
 			return Office{}, nil, fmt.Errorf("%w: transaction %d", ErrExhausted, head)
 		}
 		bump, err = encodeBump(o, m.PageSize, head+1, size)
@@ -226,20 +231,17 @@ func Takeover(ctx context.Context, st storage.Store, keys format.Keys, c Candida
 }
 
 // walk reads the log upward from the commit after head, which has database
-// size size, until a name is absent, and returns the last commit's number
-// and size. Every object is checked as a reader checks it; one that carries
-// epoch, which only this candidacy's bump may, breaks invariant 1. Between
-// reads it tries to keep lease renewed.
+// size size, until a name is absent or maxTxn is reached, and returns the
+// last commit's number and size. Every object is checked as a reader checks
+// it; one that carries epoch, which only this candidacy's bump may, breaks
+// invariant 1. Between reads it tries to keep lease renewed.
 //
 // It reads ahead of the commit it checks, as a reader's walk does, and
 // passes each commit it checks to keep, in order.
 func walk(ctx context.Context, r *Reader, lease *Lease, m format.Manifest, epoch, head uint64, size uint32, keep func(*commit)) (uint64, uint32, error) {
-	if head == math.MaxUint64 {
-		return head, size, nil
-	}
-	p := r.startPrefetch(ctx, m, head+1, math.MaxUint64)
+	p := r.startPrefetch(ctx, m, head+1, maxTxn)
 	defer p.stop()
-	for head < math.MaxUint64 {
+	for head < maxTxn {
 		lease.keep(ctx)
 		f := p.take()
 		c, err := f.c, f.err

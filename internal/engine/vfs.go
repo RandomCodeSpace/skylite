@@ -11,6 +11,8 @@ import (
 
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/vfs"
+
+	"github.com/RandomCodeSpace/skylite/internal/format"
 )
 
 // leaderVFS is the VFS a leader registers with ncruces. The main database
@@ -189,20 +191,40 @@ type mainFile struct {
 	l        *Leader
 	c        *Conn
 
+	scan     pageRun
 	inCkpt   bool // between the checkpoint-start and -done file controls
 	ckptDone bool // a checkpoint finished; it may now truncate the file
+}
+
+// A pageRun belongs to one SQLite file. Only sustained sequential reads
+// trigger read-ahead, so opening the database and looking up a point do
+// not pull in a whole range of adjacent pages.
+type pageRun struct{ last, count uint32 }
+
+func (s *pageRun) next(pgno uint32) bool {
+	if pgno != s.last+1 {
+		s.count = 0
+	}
+	s.last = pgno
+	s.count++
+	return s.count >= 4
 }
 
 // fetch reads page pgno, of ps bytes, from s, the source locate names for
 // it. It uses only the reader's store, keys and cache, which never change, so
 // it is safe while the index changes; the leader reads that way outside its
 // lock.
-func (r *Reader) fetch(ctx context.Context, s source, pgno uint32, ps int64) ([]byte, error) {
+func (r *Reader) fetch(ctx context.Context, s source, pgno uint32, ps int64, sequential bool) ([]byte, error) {
+	// At most one maximum-sized page of payload, plus record checksums.
+	span := uint32(1)
+	if sequential && r.cache != nil && r.cache.budget >= 2*format.MaxPageSize {
+		span = uint32(format.MaxPageSize / ps) //nolint:gosec // 1 to 128 pages
+	}
 	switch {
 	case s.c != nil:
-		return r.commitPage(ctx, s.c, s.e)
+		return r.commitPage(ctx, s.pageLoc, span)
 	case s.base.Txn != 0:
-		return r.basePage(ctx, s.base, pgno)
+		return r.basePage(ctx, s.base, pgno, span)
 	}
 	return make([]byte, ps), nil
 }
@@ -219,7 +241,7 @@ func (f *mainFile) ReadAt(p []byte, off int64) (int, error) {
 		}
 		if src != nil {
 			pgno := uint32(pos/l.ps) + 1 //nolint:gosec // bounded by the file size
-			page, err := l.tmpl.fetch(ctx, *src, pgno, l.ps)
+			page, err := l.tmpl.fetch(ctx, *src, pgno, l.ps, f.scan.next(pgno))
 			var stale *staleError
 			if errors.As(err, &stale) {
 				l.mu.RLock()
@@ -386,7 +408,8 @@ func (f *mainFile) CommitPhaseTwo() error {
 		return nil
 	}
 	c.done, c.uploaded, c.inCommit = c.uploaded, 0, false
-	l.uploading = false
+	l.published = c.done
+	l.uploading = nil
 	l.cond.Broadcast()
 	if c.retired {
 		// Only a later leader's compaction retires a commit the leader had
@@ -479,7 +502,7 @@ func (l *Leader) walWrite(w *walFile, p []byte, off int64) error {
 		// the database is already stopping, and the server bounds every Run
 		// with its statement time limit. Wake on the context if a caller
 		// without such a limit appears.
-		for l.uploading && l.stopped == nil {
+		for l.uploading != nil && l.stopped == nil {
 			l.cond.Wait()
 		}
 		if l.stopped != nil {
@@ -549,7 +572,7 @@ func (w *walFile) Truncate(size int64) error {
 	err := l.stopped
 	switch {
 	case err != nil:
-	case size == 0 && l.uploading:
+	case size == 0 && l.uploading != nil:
 		// A commit is uploaded but SQLite rolled it back without the
 		// rollback hook, and released the WAL lock: the leader stops when
 		// its Run returns. Until then the base version must not advance to

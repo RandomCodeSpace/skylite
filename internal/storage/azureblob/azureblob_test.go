@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -310,6 +311,46 @@ func traced(t *testing.T, attempts func(*httptrace.ClientTrace), answer rtFunc) 
 		t.Fatal(err)
 	}
 	return New(c, t.TempDir())
+}
+
+// A short or empty service page can still have a continuation. Neither the
+// scan nor an ordinary bounded List may lose the next page.
+func TestListPages(t *testing.T) {
+	for _, scan := range []bool{true, false} {
+		calls := 0
+		s := traced(t, noAttempt, func(r *http.Request) (*http.Response, error) {
+			markers := []string{"", "one+/", "two=", ""}
+			q := r.URL.Query()
+			if calls >= 3 || q.Get("marker") != markers[calls] || q.Get("prefix") != "b/" {
+				t.Fatalf("unexpected List request %d: %s", calls, q)
+			}
+			var item string
+			if calls != 1 {
+				item = fmt.Sprintf("<Blob><Name>b/%d</Name><Properties><Content-Length>7</Content-Length></Properties></Blob>", calls)
+			}
+			calls++
+			xml := "<EnumerationResults><Blobs>" + item + "</Blobs><NextMarker>" + markers[calls] + "</NextMarker></EnumerationResults>"
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/xml"}}, Body: io.NopCloser(strings.NewReader(xml)), Request: r}, nil
+		})
+		var got []storage.Entry
+		if scan {
+			for page, err := range storage.ListPages(t.Context(), s, "b/") {
+				if err != nil || len(page) != 1 {
+					t.Fatalf("page %v, %v", page, err)
+				}
+				got = append(got, page...)
+			}
+		} else {
+			var err error
+			got, err = s.List(t.Context(), "b/", "", 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if calls != 3 || len(got) != 2 || got[0].Key != "b/0" || got[1].Key != "b/2" || got[1].Size != 7 {
+			t.Fatalf("scan=%t: %d requests, entries %v", scan, calls, got)
+		}
+	}
 }
 
 // answer returns a transport answer with status and the Azure error code.

@@ -182,7 +182,13 @@ func TestLeadChecksOffice(t *testing.T) {
 // manifest does, fails with ErrStopped, which a caller can tell from a
 // failure of the database, not with the I/O error SQLite turns it into.
 func TestOpenFailsStoppedWhenTheLeaderStops(t *testing.T) {
-	st, keys, o := newDatabase(t, 4096)
+	for size := uint32(512); size <= 65536; size *= 2 {
+		t.Run(fmt.Sprint(size), func(t *testing.T) { checkOpenAcrossStop(t, size) })
+	}
+}
+
+func checkOpenAcrossStop(t *testing.T, size uint32) {
+	st, keys, o := newDatabase(t, size)
 	cfg := testConfig()
 	cfg.Cache = NewCache(0) // every page read reaches storage
 	l := lead(t, st, keys, o, cfg)

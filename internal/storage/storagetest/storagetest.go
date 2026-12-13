@@ -2380,13 +2380,17 @@ func testBodyErrorText(t reporter, s storage.Store) {
 	expectMissing(t, s, "new")
 }
 
-// Silent returns the host:port of a server that accepts connections and
-// reads what they send but never answers, and lowers
-// storage.ResponseHeaderTimeout to d until the test ends, so that a backend
-// opened after it fails its requests to the server within about d. A test
-// that calls it must not run in parallel with others.
-func Silent(t *testing.T, d time.Duration) string {
+// Silent checks a backend against a server that reads requests but never
+// answers. Vary the response-header budget and restore it between cases.
+// Tests using this process-wide setting must run serially.
+func Silent(t *testing.T, check func(t *testing.T, addr string)) {
 	t.Helper()
+	for _, d := range []time.Duration{200 * time.Millisecond, 400 * time.Millisecond} {
+		t.Run(d.String(), func(t *testing.T) { check(t, silent(t, d)) })
+	}
+}
+
+func silent(t *testing.T, d time.Duration) string {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

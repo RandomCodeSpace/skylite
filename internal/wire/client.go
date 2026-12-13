@@ -278,6 +278,7 @@ type Reader struct {
 	params   int64 // names read
 	result   int64 // bytes of the frames before the terminal frame
 	limit    int64 // the most result may reach; 0 for no limit
+	remain   int   // bytes left in a bounded drain, negative for no limit
 	f        Frame
 }
 
@@ -285,6 +286,10 @@ type Reader struct {
 // terminal frame pass n bytes, newlines included: a channel's advertised
 // result_bytes, which its owner never exceeds.
 func (r *Reader) LimitResult(n int64) { r.limit = n }
+
+// LimitRemaining bounds a drain to n more bytes, including skipped and
+// terminal frames. Enforce the bound before decoding even one large row.
+func (r *Reader) LimitRemaining(n int) { r.remain = n }
 
 // NewReader returns a Reader of a response to a request whose done frame is
 // of kind k, reading frames of at most maxFrame bytes, newline included.
@@ -295,12 +300,8 @@ func NewReader(r io.Reader, k DoneKind, maxFrame int) (*Reader, error) {
 	if maxFrame < 2 {
 		return nil, fmt.Errorf("wire: frame size %d is below 2", maxFrame)
 	}
-	return &Reader{br: bufio.NewReaderSize(r, 64<<10), kind: k, maxFrame: maxFrame}, nil
+	return &Reader{br: bufio.NewReaderSize(r, 64<<10), kind: k, maxFrame: maxFrame, remain: -1}, nil
 }
-
-// Result returns the bytes of the frames before the terminal frame read so
-// far, newlines included: what LimitResult bounds.
-func (r *Reader) Result() int64 { return r.result }
 
 // Next returns the next frame. After the terminal frame it returns io.EOF.
 func (r *Reader) Next() (*Frame, error) {
@@ -347,6 +348,12 @@ func (r *Reader) readLine() ([]byte, error) {
 	r.line = r.line[:0]
 	for {
 		chunk, err := r.br.ReadSlice('\n')
+		if r.remain >= 0 {
+			if len(chunk) > r.remain {
+				return nil, malformed("the response exceeds the drain limit")
+			}
+			r.remain -= len(chunk)
+		}
 		if len(r.line)+len(chunk) > r.maxFrame {
 			return nil, malformed("a frame exceeds %d bytes", r.maxFrame)
 		}

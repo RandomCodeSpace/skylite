@@ -96,15 +96,18 @@ func TestWatermarkNeverLowers(t *testing.T) {
 		_ = ww.Done(queryDone(txns[n.Add(1)-1]))
 	})
 	db := openDB(t, f.config())
-	for range 4 {
+	for i := range txns {
 		rows, err := db.Query("SELECT 1")
+		if i == 1 {
+			if !errors.Is(err, wire.ErrMalformed) {
+				t.Fatalf("answer below min_txn: %v", err)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = rows.Close()
-		if int(n.Load()) == len(txns) {
-			break
-		}
 	}
 	calls := f.lastCalls()
 	for i, want := range []int64{0, 41, 41} {
@@ -417,9 +420,84 @@ func TestCancelMidStreamDriverRows(t *testing.T) {
 	<-gone
 }
 
+// The first request stops after a row, before a terminal frame. Snapshot
+// information must already be visible to the pool or the read must fail.
+func TestEarlyQuerySnapshot(t *testing.T) {
+	for _, header := range []string{"", "7"} {
+		f := newFake(t, true, func(w http.ResponseWriter, ww *wire.Writer, c call, _ *http.Request) {
+			if header != "" {
+				w.Header().Set(wire.SnapshotHeader, header)
+			}
+			_ = ww.Columns(bookColumns[:1])
+			_ = ww.Row([]any{int64(7)})
+			if c.req.MinTxn == 7 {
+				_ = ww.Done(queryDone(7))
+			}
+		})
+		db := openDB(t, f.config())
+		var n int
+		err := db.QueryRow("SELECT id FROM books LIMIT 1").Scan(&n)
+		if header == "" {
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("unverified legacy read: %v, want unexpected EOF", err)
+			}
+			continue
+		}
+		if err != nil || n != 7 {
+			t.Fatalf("first row: %d, %v", n, err)
+		}
+		err = db.QueryRow("SELECT id FROM books LIMIT 1").Scan(&n)
+		if calls := f.lastCalls(); err != nil || len(calls) != 2 || calls[1].req.MinTxn != 7 {
+			t.Fatalf("second read: %v, want min_txn 7", err)
+		}
+	}
+}
+
+func TestQuerySnapshotValidation(t *testing.T) {
+	for _, values := range [][]string{{""}, {"0"}, {"+8"}, {"09"}, {"-1"}, {"9223372036854775808"}, {"8", "8"}, {"7"}, {"9"}} {
+		f := newFake(t, true, func(w http.ResponseWriter, ww *wire.Writer, _ call, _ *http.Request) {
+			for _, v := range values {
+				w.Header().Add(wire.SnapshotHeader, v)
+			}
+			_ = ww.Done(queryDone(8))
+		})
+		db := openDB(t, f.config())
+		if rows, err := db.Query("SELECT 1"); !errors.Is(err, wire.ErrMalformed) {
+			if rows != nil {
+				_ = rows.Close()
+			}
+			t.Errorf("snapshot %q: %v, want malformed answer", values, err)
+		}
+	}
+}
+
+func TestSnapshotBelowMinimumRefusedBeforeRows(t *testing.T) {
+	f := newFake(t, true, func(w http.ResponseWriter, ww *wire.Writer, c call, r *http.Request) {
+		if c.req.MinTxn == 0 {
+			_ = ww.Done(queryDone(8))
+			return
+		}
+		w.Header().Set(wire.SnapshotHeader, "7")
+		answerRows(bookColumns[:1], [][]any{{int64(7)}}, 0, 7)(w, ww, c, r)
+	})
+	db := openDB(t, f.config())
+	rows, err := db.Query("SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rows.Close()
+	var n int
+	if err := db.QueryRow("SELECT id FROM books").Scan(&n); !errors.Is(err, wire.ErrMalformed) || n != 0 {
+		t.Fatalf("stale snapshot: id %d, error %v", n, err)
+	}
+}
+
 func TestRowsCloseMidStream(t *testing.T) {
 	gone := make(chan struct{})
-	f := newFake(t, true, blockingRows(gone))
+	f := newFake(t, true, func(w http.ResponseWriter, ww *wire.Writer, c call, r *http.Request) {
+		w.Header().Set(wire.SnapshotHeader, "1")
+		blockingRows(gone)(w, ww, c, r)
+	})
 	c, err := NewConnector(f.config())
 	if err != nil {
 		t.Fatal(err)

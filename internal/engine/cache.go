@@ -5,9 +5,9 @@ import (
 	"sync"
 )
 
-// Cache holds verified page bodies fetched from storage, up to a fixed
-// number of bytes of heap, and evicts the least recently used. Entries are
-// keyed by the immutable identity of what was fetched (object key, version
+// Cache holds verified page bodies up to a fixed number of bytes of heap
+// and evicts the least recently used. Entries are keyed by the immutable
+// identity of what was read or written (object key, version
 // token and offset), so a hit is always the bytes that object version holds
 // there; which object a page is read from is decided by the reader, never by
 // the cache. Correctness never depends on it. A Cache is safe for concurrent

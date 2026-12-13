@@ -29,6 +29,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLInvalidAuthorizationSpecException;
+import java.sql.SQLNonTransientException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTransientConnectionException;
 import java.sql.Statement;
@@ -74,7 +75,7 @@ class SkyliteServerIT {
                 .directory(repo.toFile())
                 .redirectErrorStream(true);
         Map<String, String> env = build.environment();
-        env.putIfAbsent("GOTOOLCHAIN", "go1.26.11");
+        env.putIfAbsent("GOTOOLCHAIN", "go1.26.12");
         env.put("GOFLAGS", "-buildvcs=false");
         env.put("CGO_ENABLED", "0");
         Process p = build.start();
@@ -411,6 +412,35 @@ class SkyliteServerIT {
                 assertTrue(rs.next());
                 assertEquals("one,two,three", rs.getString(1), "rolled back to the savepoint, then committed");
             }
+        }
+    }
+
+    @Test
+    void savepointNamesFoldOnlyAsciiLetters() throws Exception {
+        try (Connection writer = connect(); Connection reader = connect(); Statement w = writer.createStatement()) {
+            w.executeUpdate("CREATE TABLE sp (x INTEGER)");
+            writer.setAutoCommit(false);
+            var outer = writer.setSavepoint("Foo");
+            w.executeUpdate("INSERT INTO sp VALUES (1)");
+            var inner = writer.setSavepoint("foo");
+            w.executeUpdate("INSERT INTO sp VALUES (2)");
+            assertEquals("3B001", assertThrows(SQLNonTransientException.class,
+                    () -> writer.rollback(outer)).getSQLState());
+            writer.rollback(inner); // the inner savepoint still shadows the outer one
+            assertEquals(1, count(writer, "sp"));
+            assertEquals("3B001", assertThrows(SQLNonTransientException.class,
+                    () -> writer.releaseSavepoint(outer)).getSQLState());
+            writer.releaseSavepoint(inner);
+            writer.rollback(outer);
+            writer.commit();
+            assertEquals(0, count(reader, "sp"));
+
+            var upper = writer.setSavepoint("É");
+            w.executeUpdate("INSERT INTO sp VALUES (3)");
+            writer.setSavepoint("é");
+            writer.rollback(upper);
+            writer.commit();
+            assertEquals(0, count(reader, "sp"));
         }
     }
 

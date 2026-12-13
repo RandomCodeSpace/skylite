@@ -83,8 +83,12 @@ final class SkyliteResultSet implements ResultSet {
             return false;
         }
         if (maxRows > 0 && rowNumber >= maxRows) {
-            finish();
-            return false;
+            try {
+                stmt.conn.session().raise(ex.txnAtLimit());
+                return false;
+            } finally {
+                finish();
+            }
         }
         Frame f;
         try {

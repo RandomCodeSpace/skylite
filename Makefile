@@ -1,7 +1,7 @@
 # The newest Go this project may use is 1.27.1, and govulncheck reports
 # standard-library advisories against it, so builds stay on the 1.26 line.
 # CI sets GOTOOLCHAIN=local after installing the newest 1.26 release.
-export GOTOOLCHAIN ?= go1.26.11
+export GOTOOLCHAIN ?= go1.26.12
 
 GOVULNCHECK_VERSION := v1.9.0
 
@@ -106,9 +106,24 @@ integration-gcs:
 # The load generator (TestPerf in driver/acceptance) against a skylite serve
 # built from this tree, on a local store, or on Azure with SKYLITE_PERF_PREFIX
 # set (see CONTRIBUTING.md). It prints a PERF line per phase.
+PERF_TEST = cd driver/acceptance && SKYLITE_PERF=1 go test -count=1 -v -timeout 30m -run '^TestPerf$$' .
 .PHONY: perf
 perf:
-	cd driver/acceptance && SKYLITE_PERF=1 go test -count=1 -v -timeout 30m -run '^TestPerf$$' .
+	$(PERF_TEST)
+
+# A private emulator per run. Only pass the published loopback port.
+.PHONY: perf-azurite
+perf-azurite:
+	@set -e; name="skylite-perf-$$$$"; \
+	docker run -d --rm --name "$$name" -p 127.0.0.1::10000 $(AZURITE_IMAGE) \
+	  azurite-blob --blobHost 0.0.0.0 --blobPort 10000 >/dev/null; \
+	trap 'docker stop "$$name" >/dev/null 2>&1' EXIT; \
+	addr=$$(docker port "$$name" 10000/tcp); \
+	export SKYLITE_PERF_AZURITE_PORT=$${addr#127.0.0.1:}; \
+	endpoint="http://127.0.0.1:$$SKYLITE_PERF_AZURITE_PORT/devstoreaccount1"; \
+	for i in $$(seq 60); do curl -s --max-time 2 -o /dev/null "$$endpoint" && break; sleep 1; done; \
+	curl -s --max-time 2 -o /dev/null "$$endpoint" || { echo "perf-azurite: Azurite did not start" >&2; exit 1; }; \
+	$(PERF_TEST)
 
 # Documentation site (Hugo). Run from the repository root.
 #

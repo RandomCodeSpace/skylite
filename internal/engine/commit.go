@@ -2,12 +2,14 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/RandomCodeSpace/skylite/internal/format"
 	"github.com/RandomCodeSpace/skylite/internal/storage"
@@ -183,6 +185,10 @@ func (w *offsetWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// commitTimeout covers all attempts and resolving reads for an ordinary
+// commit (record 0005, requirement 14). It outlives a disconnected caller.
+const commitTimeout = 20 * time.Second
+
 // createOutcome is how a create resolved.
 type createOutcome int
 
@@ -204,7 +210,7 @@ func (l *Leader) commit(w *walFile, cp *capture) error {
 	// SQLite releases the write lock before it sends phase two, so a second
 	// writer can get here first. The checks below then see what maintenance
 	// changed meanwhile (decision 10, steps 2 and 3).
-	for l.uploading && l.stopped == nil {
+	for l.uploading != nil && l.stopped == nil {
 		l.cond.Wait()
 	}
 	var refuse error
@@ -230,8 +236,8 @@ func (l *Leader) commit(w *walFile, cp *capture) error {
 	}
 	if refuse == nil {
 		c.idUsed = true
-		l.uploading = true
-		// New Snapshots wait from here; one whose read is taking its
+		l.uploading = c
+		// Gated snapshots wait from here; one whose read is taking its
 		// snapshot finishes before the create (record 0005, requirement 12).
 		for l.snapshots > 0 && l.stopped == nil {
 			l.cond.Wait()
@@ -245,13 +251,13 @@ func (l *Leader) commit(w *walFile, cp *capture) error {
 		return l.fail(w, cp.start, refuse)
 	}
 	// A panic in build creates nothing and leaves no phase two to clear the
-	// flag. The connection's discard or the leader's stop clears it today;
+	// slot. The connection's discard or the leader's stop clears it today;
 	// this does not depend on that.
 	building := true
 	defer func() {
 		if building {
 			l.cmu.Lock()
-			l.uploading = false
+			l.uploading = nil
 			l.cond.Broadcast()
 			l.cmu.Unlock()
 		}
@@ -267,7 +273,15 @@ func (l *Leader) commit(w *walFile, cp *capture) error {
 	l.cmu.Lock()
 	c.inCommit = true
 	l.cmu.Unlock()
-	res, version, retired, err := l.create(b)
+	// Only the leader's lifetime and the resolution bound apply from the
+	// commit point on. A late reply cannot resolve this commit in time.
+	deadline := time.Now().Add(commitTimeout)
+	ctx, cancel := context.WithDeadline(l.ctx, deadline)
+	defer cancel()
+	res, version, retired, err := l.create(ctx, b)
+	if !time.Now().Before(deadline) {
+		res, err = createIndeterminate, context.DeadlineExceeded
+	}
 	switch res {
 	case createCommitted:
 		l.cmu.Lock()
@@ -295,13 +309,11 @@ func (l *Leader) commit(w *walFile, cp *capture) error {
 		err = l.fail(w, cp.start, fmt.Errorf("%w: every attempt to create commit %d had no effect: %w", ErrNotCommitted, h.Txn, err))
 		return err
 	case createFenced:
-		err = l.fail(w, cp.start, fmt.Errorf("%w: %w: commit %d", ErrNotCommitted, ErrFenced, h.Txn))
-		_ = l.stop(err)
-		return err
+		return l.fail(w, cp.start, fmt.Errorf("%w: %w: commit %d", ErrNotCommitted, ErrFenced, h.Txn))
 	}
 	l.cmu.Lock()
 	defer l.cmu.Unlock()
-	c.inCommit, l.uploading = false, false
+	c.inCommit, l.uploading = false, nil
 	c.outcome = fmt.Errorf("%w: commit %d: %w", ErrUnknown, h.Txn, err)
 	stopped := l.stopLocked(c.outcome)
 	c.outcome = fmt.Errorf("%w: %w", ErrStopped, c.outcome)
@@ -315,11 +327,20 @@ func (l *Leader) commit(w *walFile, cp *capture) error {
 func (l *Leader) fail(w *walFile, start int64, cause error) error {
 	l.cmu.Lock()
 	defer l.cmu.Unlock()
-	w.c.inCommit, l.uploading = false, false
-	l.cond.Broadcast()
+	w.c.inCommit = false
+	// WAL parsing can fail before this writer claims the slot, while the
+	// previous writer has published its WAL but has not run phase two.
+	if l.uploading == w.c {
+		l.uploading = nil
+		l.cond.Broadcast()
+	}
 	if err := l.truncateWAL(w, start); err != nil {
 		w.c.outcome = fmt.Errorf("%w: %w", ErrNotCommitted, l.stopLocked(err))
 		return w.c.outcome
+	}
+	if errors.Is(cause, ErrFenced) {
+		// Publish the stop before any snapshot can observe the cleared gate.
+		_ = l.stopLocked(cause)
 	}
 	w.c.outcome = cause
 	return cause
@@ -349,20 +370,20 @@ func (l *Leader) truncateWAL(w *walFile, start int64) error {
 // says. It repeats the identical create after any failure, up to
 // createAttempts. An unknown outcome is sticky. A precondition failure is
 // resolved by reading the name.
-func (l *Leader) create(b *built) (res createOutcome, version string, retired bool, err error) {
+func (l *Leader) create(ctx context.Context, b *built) (res createOutcome, version string, retired bool, err error) {
 	var unknown, occupied bool
 	for range createAttempts {
-		if l.ctx.Err() != nil {
-			err = l.ctx.Err()
+		if ctx.Err() != nil {
+			err = ctx.Err()
 			break
 		}
-		version, err = l.st.Create(l.ctx, b.key, io.NewSectionReader(l.scratch, 0, b.size))
+		version, err = l.st.Create(ctx, b.key, io.NewSectionReader(l.scratch, 0, b.size))
 		switch {
 		case err == nil:
 			return createCommitted, version, false, nil
 		case errors.Is(err, storage.ErrPreconditionFailed):
 			occupied = true
-			res, version, retired, err = l.readName(b)
+			res, version, retired, err = l.readName(ctx, b)
 			if err == nil {
 				return res, version, retired, nil
 			}
@@ -385,8 +406,8 @@ func (l *Leader) create(b *built) (res createOutcome, version string, retired bo
 // or not; an epoch bump means it is fenced. Anything else breaks an
 // invariant. A failed read returns notCommitted with the error, to be
 // retried.
-func (l *Leader) readName(b *built) (createOutcome, string, bool, error) {
-	rc, info, err := l.st.Get(l.ctx, b.key)
+func (l *Leader) readName(ctx context.Context, b *built) (createOutcome, string, bool, error) {
+	rc, info, err := l.st.Get(ctx, b.key)
 	if errors.Is(err, storage.ErrNotFound) {
 		return createIndeterminate, "", false, fmt.Errorf("%w: commit %d absent after its create failed its precondition", ErrCorrupt, b.h.Txn)
 	}

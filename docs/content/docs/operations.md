@@ -70,6 +70,19 @@ These timings are at the default `lease_ttl` of 60 seconds; the outage after a k
 
 On SIGTERM or SIGINT the server reports itself not ready, stops accepting connections, waits up to one minute for running requests, releases its leases and exits with status 0. If requests are still running after a minute, it closes their connections and exits with status 1. A second signal ends it at once. Give the process more than 60 seconds between SIGTERM and SIGKILL (in Kubernetes, `terminationGracePeriodSeconds` above 60). Releasing the leases can take up to `lease_ttl` more against a stalled store; a process killed during the release is safe, but the next leader then waits for the lease to expire.
 
+## Cold backup and restore
+
+This procedure needs downtime. A copy taken while a leader or compactor can still change the objects may combine different snapshots.
+
+1. Drain writes and record the leader's transaction number and a set of known values. Disable automatic restarts. Stop all servers and maintenance jobs that can write to this database. Confirm a clean shutdown.
+2. Copy every object under `<prefix>/<database>/`, including the manifest, lease, base groups and entire commit log. Preserve relative names, bytes and metadata. Record lengths and SHA-256 hashes and verify the backup against that inventory.
+3. Restore into an empty, isolated container. Use create-only writes and copy the manifest last. Verify the complete inventory before starting a server.
+4. Start one isolated server pointing at the copy. Check the known values and transaction number, allowing for the new leader's takeover commit. On a rehearsal copy, verify a new write survives a restart. Keep the original offline at cutover so clients cannot write to two independent histories.
+
+## Upgrading clients and servers
+
+The snapshot header and driver behavior below require builds containing these changes. Upgrade the servers first. Forward the `Skylite-Snapshot-Txn` response header unchanged through the ingress and any proxies. Check that a stateless query returning rows has one such header and that it matches the final `done.txn`. Then upgrade the drivers. These steps preserve the pool's read watermark when an application closes a result early. During a rolling upgrade, consume older servers' results to the end and check for errors.
+
 ## Readiness
 
 With `probe_listen` set, `GET /readyz` on that address answers `200` while the server leads at least one configured database or has a fresh follower for one, and `503` otherwise and from the start of shutdown. Use it as the readiness probe. It needs no token and serves plain HTTP, so do not expose it outside the cluster.
@@ -77,7 +90,7 @@ With `probe_listen` set, `GET /readyz` on that address answers `200` while the s
 Two consequences:
 
 - A server whose databases do not exist yet is not ready, so a Service that sends traffic only to ready pods never delivers the first `PUT`. Create databases through a second Service over the same pods with `publishNotReadyAddresses: true`, or with `kubectl port-forward` to one pod.
-- Readiness is per pod, not per database. One database stuck at a commit-log limit its leader cannot compact past makes the pod not ready for every database it leads.
+- Readiness is per pod, not per database. One database stuck at a commit-log limit its leader cannot compact past makes the pod unready. The probe checks even without client traffic. Look for `database cannot compact past its tail bound` and the database name in the logs. A retryable compaction failure alone does not veto readiness.
 
 ## Errors to handle
 
@@ -104,7 +117,9 @@ An issuer whose keys come through OIDC discovery has them fetched on the first r
 | Code | HTTP | Meaning |
 |---|---|---|
 | `channel_lost` | 410 | The write channel ended, for example because its leader stopped. A write that was running may have committed. |
-| `commit_outcome_unknown` | final frame | The commit's upload had no definite answer from storage. The server stops serving the database. |
+| `commit_outcome_unknown` | final frame | Storage gave no definite answer within the commit budget. The server stops serving the affected database and a new leader must settle the outcome. |
+
+Once a write reaches its commit point, the leader has 20 seconds in total for object creation, retries and any read needed to resolve the outcome. A client timeout during this interval cannot cancel the commit. A lost response can mean that the write succeeded. Resolve the outcome before retrying.
 
 To settle a write whose channel was lost, send `resolve` with the channel's token and the write's sequence number to the leader, or with a peer listener to any pod; the [Go driver](/docs/go-driver/#errors-and-retries) does this itself. The leader answers one of:
 
@@ -148,6 +163,24 @@ A `resolve` refused with `503` `behind`, or with any code in the first table, ca
 
 The server's own checks, in order, and which code each gives, are in the [server reference](/docs/server/#checks-before-acceptance).
 
+## Metrics
+
+Scrape `GET /metrics` on the private `probe_listen` address. Keep both probes inside your trusted network. The listener serves plain HTTP without authentication.
+
+| Question | Signal |
+|---|---|
+| Which operations fail, even after HTTP 200? | `skylite_responses_total` by `operation` and terminal `code`. Success is `done`. Investigate `commit_outcome_unknown` with [the resolution procedure](#errors-to-handle). |
+| Where is latency increasing? | `skylite_response_duration_seconds` by operation measures time from the request headers to the local terminal response. Compare it with the `skylite_write_lock_wait_seconds` histogram, which includes unsuccessful acquisitions. |
+| Are requests queuing? | `skylite_write_lock_waiters` and `skylite_connection_waiters` are current counts across the pod. For persistent lock queues, check transaction lifetimes and writer concurrency before adding client connections. |
+
+Count protocol responses separately from application transactions. The pod deciding an answer counts it, including a replay. A forwarding pod skips a relayed response. A `done` does not prove that the client received it. Measure end-to-end latency and committed transactions at the client.
+
+For p99 by operation across pods, use the same time window and histogram buckets on every pod.
+
+```promql
+histogram_quantile(0.99, sum by (le, operation) (rate(skylite_response_duration_seconds_bucket[5m])))
+```
+
 ## Logs
 
-The server writes JSON lines to standard error: start and stop, each refused request with its request id and code, authentication refusals with the issuer and subject, database creation, leadership changes, and failures. There is no metrics endpoint. Logs never hold a token, SQL text or parameters.
+The server writes JSON lines to standard error: start and stop, each refused request with its request id and code, authentication refusals with the issuer and subject, database creation, leadership changes, and failures. Logs never hold a token, SQL text or parameters.

@@ -159,13 +159,14 @@ func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
 // CutMessage returns the longest prefix of msg, cut at a character boundary,
 // whose JSON string encoding, quotes included, takes at most limit bytes.
 // Invalid UTF-8 in the prefix is replaced with U+FFFD, which the encoding
-// needs; the replacement never makes the encoding longer.
+// needs; the replacement never makes the encoding longer. A shortened
+// message can be kept in a receipt without retaining the original string.
 func CutMessage(msg string, limit int) string {
 	n := 2
 	for i, r := range msg {
 		n += quotedLen(r)
 		if n > limit {
-			msg = msg[:i]
+			msg = strings.Clone(msg[:i])
 			break
 		}
 	}

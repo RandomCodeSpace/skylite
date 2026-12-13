@@ -15,6 +15,7 @@ import java.sql.SQLException;
 import java.sql.SQLNonTransientException;
 import java.sql.SQLTimeoutException;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -81,7 +82,9 @@ final class Exchange implements FrameReader.Frames {
     private volatile InputStream body;
     private volatile FrameReader reader;
     private volatile ScheduledFuture<?> timer;
-    private volatile boolean cancelled, timedOut, stalled, closed;
+    private volatile boolean cancelled, timedOut, stalled, closed, limitExpired;
+    private List<String> snapshotHeader;
+    private long minTxn, snapshotTxn;
     private final int timeoutSeconds;
     private final int networkMillis;
 
@@ -233,17 +236,42 @@ final class Exchange implements FrameReader.Frames {
             throw Errors.transport("the server answered with a redirect (HTTP status " + status
                     + "), which the driver never follows", null);
         }
-        if (!resp.headers().allValues("Skylite-Protocol").equals(java.util.List.of("1"))) {
+        if (!resp.headers().allValues("Skylite-Protocol").equals(List.of("1"))) {
             ex.close();
             throw Errors.transport("the answer (HTTP status " + status
                     + ") has no Skylite-Protocol: 1 header, so it is not from a skylite server", null);
+        }
+        if (kind == FrameReader.Kind.QUERY) {
+            ex.snapshotHeader = resp.headers().allValues("Skylite-Snapshot-Txn");
         }
         ex.reader = new FrameReader(network > 0 ? ex.new Watched(resp.body()) : resp.body(), kind, FrameReader.MAX_FRAME);
         return ex;
     }
 
+    /** Checks a query against the minimum sent on this attempt. Older servers send only done.txn. */
+    long checkQuerySnapshot(long minTxn) throws SQLException {
+        this.minTxn = minTxn;
+        if (snapshotHeader.isEmpty()) {
+            return 0;
+        }
+        if (snapshotHeader.size() == 1) {
+            String value = snapshotHeader.getFirst();
+            try {
+                long txn = Long.parseLong(value);
+                if (txn > 0 && txn >= minTxn && Long.toString(txn).equals(value)) {
+                    snapshotTxn = txn;
+                    return txn;
+                }
+            } catch (NumberFormatException ignored) {
+                // Not a decimal long.
+            }
+        }
+        close();
+        throw Errors.transport("malformed response: invalid Skylite-Snapshot-Txn for the requested min_txn", null);
+    }
+
     private boolean stopping() {
-        return cancelled || timedOut || stalled || closed;
+        return cancelled || timedOut || stalled || closed || limitExpired;
     }
 
     /**
@@ -270,6 +298,9 @@ final class Exchange implements FrameReader.Frames {
                 close();
                 throw stopped(null);
             }
+            if (f instanceof FrameReader.Done d && (d.txn() < minTxn || snapshotTxn != 0 && d.txn() != snapshotTxn)) {
+                throw new Malformed("done.txn is inconsistent with min_txn or Skylite-Snapshot-Txn");
+            }
             if (f == null || f instanceof FrameReader.Done || f instanceof Failure) {
                 stopTimer();
             }
@@ -289,6 +320,26 @@ final class Exchange implements FrameReader.Frames {
         }
     }
 
+    /** Without a snapshot header, allow one more frame and a bounded wait for the terminal and EOF. */
+    @Override
+    public long txnAtLimit() throws SQLException {
+        if (stopping()) {
+            throw stopped(null);
+        }
+        if (snapshotTxn != 0) {
+            return snapshotTxn;
+        }
+        ScheduledFuture<?> limit = Timer.later(() -> {
+            limitExpired = true;
+            abort();
+        }, CANCEL_WAIT.toMillis());
+        try {
+            return FrameReader.Frames.terminalTxn(next());
+        } finally {
+            limit.cancel(false);
+        }
+    }
+
     /** The exception for a request this driver stopped: cancelled, timed out or closed. */
     private SQLException stopped(Throwable cause) {
         if (timedOut) {
@@ -299,6 +350,9 @@ final class Exchange implements FrameReader.Frames {
         }
         if (stalled) {
             return Errors.transport("no response bytes within the network timeout of " + networkMillis + " ms", cause);
+        }
+        if (limitExpired) {
+            return Errors.transport("incomplete response: timed out waiting for the transaction at the row limit", cause);
         }
         SkyliteConnection c = owner.connection();
         return c.isClosed() ? c.closedError() : Errors.closed("result set");

@@ -61,7 +61,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 {"done":{"txn":4,"read_only":true,"rows_affected":0,"last_insert_rowid":0}}
 ```
 
-The answer is a `columns` frame, one array per row, then `done`. `txn` is the transaction number of the snapshot the read saw.
+The answer is a `columns` frame, one array per row, then `done`. `txn` is the transaction number of the snapshot the read saw. The server sends the same number in the `Skylite-Snapshot-Txn` header before the first row. Remember that number for later `min_txn` requests even if you stop reading early. Check the terminal frame for the outcome of a complete query.
 
 | Field | Required | Meaning |
 |---|---|---|

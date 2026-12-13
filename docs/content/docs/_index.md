@@ -31,7 +31,7 @@ skylite suits services that want a small relational database without running a s
 
 ## Release and support
 
-skylite is beta: interfaces can still change between releases. The current release is v0.0.7.
+skylite is beta: interfaces can still change between releases. The current release is v0.0.8.
 
 - **Server:** signed `tar.gz` binaries for Linux and macOS on amd64 and arm64, with SBOMs and a Cosign signature. There is no container image or Helm chart.
 - **Go driver:** the package `github.com/RandomCodeSpace/skylite/driver`, in the main module.

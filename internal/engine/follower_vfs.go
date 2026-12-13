@@ -141,6 +141,7 @@ func (snapshotVFS) Access(name string, flags vfs.AccessFlag) (bool, error) {
 // the file's transaction, page size and length cannot change.
 type snapshotFile struct {
 	reader  Reader
+	scan    pageRun
 	ctx     context.Context
 	readErr error
 }
@@ -159,7 +160,7 @@ func (f *snapshotFile) ReadAt(p []byte, off int64) (int, error) {
 		if pgno == format.LockPage(f.reader.PageSize()) {
 			clear(chunk)
 		} else {
-			page, err := f.reader.ReadPage(f.ctx, pgno)
+			page, err := f.reader.readPage(f.ctx, pgno, f.scan.next(pgno))
 			if err != nil {
 				// Keep the original cause even if SQLite discards it or a
 				// caller ignores a statement's error.
@@ -169,7 +170,7 @@ func (f *snapshotFile) ReadAt(p []byte, off int64) (int, error) {
 				return n, err
 			}
 			if pgno == 1 {
-				// ReadPage returns an owned copy. Present a rollback-mode
+				// readPage returns an owned copy. Present a rollback-mode
 				// header whose page count and validity match this snapshot.
 				page[18], page[19] = 1, 1
 				binary.BigEndian.PutUint32(page[28:32], f.reader.Size())

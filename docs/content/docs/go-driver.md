@@ -10,10 +10,10 @@ The Go driver is the package `github.com/RandomCodeSpace/skylite/driver` (packag
 
 ## Install
 
-The driver is part of the main module and needs Go 1.26 or later:
+The driver is part of the main module. Building the current source requires Go 1.26.12 or later. To install the published release, run
 
 ```sh
-go get github.com/RandomCodeSpace/skylite@v0.0.7
+go get github.com/RandomCodeSpace/skylite@v0.0.8
 ```
 
 ## Connect
@@ -92,7 +92,7 @@ Use `database/sql` as with any driver:
 Each `sql.DB` remembers the newest transaction any of its answers reported, and sends it as `min_txn` with every later read, `begin`, autocommit write and read-only open. A server that has not reached it waits for it or passes the request to the leader. So, across every connection of one `sql.DB`:
 
 - **Read your writes.** A read after a write or commit that returned sees it, whichever server answers.
-- **Monotonic reads.** No read sees an older state than an earlier read saw. A `QueryRow`, whose rows `database/sql` closes after the first, still counts: the driver reads on for up to 64 KiB or 250 ms for the end of the answer, which carries its transaction number. A query whose rows you close earlier than that leaves the watermark where it was.
+- **Monotonic reads.** The driver reads `Skylite-Snapshot-Txn` before returning rows. A later read therefore includes the snapshot even if you use `QueryRow` or close the rows early. With an older server or a proxy that strips the header, the driver needs the final `done` frame. On early close it reads up to 64 KiB more for up to 250 ms. If it cannot verify the snapshot, `QueryRow.Scan` or `Rows.Close` returns an error. Check that error before using the result.
 - A transaction reads the snapshot its `begin` took, at least the watermark then, and nothing that commits after.
 
 Two `sql.DB`s, and two processes, share nothing: pass a transaction number between them yourself if you need these guarantees across them.
@@ -150,7 +150,7 @@ The driver is registered for `sql.Open` as `"skylite"`, but a DSN cannot carry a
 ### What works
 
 - **Queries.** `QueryContext` and `QueryRowContext` outside a transaction send the statement to the stateless `query` endpoint. Rows are decoded as their frames arrive, never buffered whole. `Rows.Close` before the end releases the response, and a cancelled context aborts the request. A statement the server answers with `needs_channel`, because it is not a pure read, such as an `INSERT ... RETURNING`, is sent on the write channel instead; the server executed nothing the first time.
-- **Writes.** `ExecContext` runs the statement on the connection's write channel: outside a transaction, an autocommit write of one statement. `RowsAffected` and `LastInsertId` are the server's `rows_affected` and `last_insert_rowid`. An `ExecContext` of a read also goes on the channel, and takes the database's write lock there.
+- **Writes.** `ExecContext` runs the statement on the connection's write channel: outside a transaction, an autocommit write of one statement. `RowsAffected` and `LastInsertId` are the server's `rows_affected` and `last_insert_rowid`. An `ExecContext` of a read also goes on the channel, and takes the database's write lock there. Each connector sends at most eight autocommit statements at once. Additional callers wait locally within their request deadlines. A caller that times out in this queue sends nothing. Stateless reads and explicit transactions bypass the queue so an open transaction can release its lock.
 - **Transactions.** `BeginTx` sends `begin` on the write channel, or for a read-only transaction on the read-only channel; every statement of the transaction, queries included, then goes on that channel, and `Commit` and `Rollback` send `commit` and `rollback`. Every isolation level that SQLite's serializable isolation satisfies is accepted and served at serializable; `sql.LevelLinearizable` and values outside `database/sql`'s levels are refused, and nothing is sent for them. `Commit` and `Rollback` take no context: the driver bounds `Commit` by the `BeginTx` context's deadline or 30 seconds, and `Rollback` by 30 seconds. A statement that fails inside a transaction leaves it as the server reports it: open, or aborted, in which case every request but `rollback` fails with `transaction_aborted`. When `Commit` or `Rollback` ends with the server's transaction possibly still open or aborted, because the request failed before it was sent (a token source error, say) or the commit was answered `transaction_aborted`, the driver closes the channel, waiting up to 5 seconds, which rolls back what the server holds, and discards the connection, so that the next borrower never runs inside that transaction. `Commit` and `Rollback` return the original error.
 - **Channel results.** A request on a channel is settled before any of its rows reach `database/sql`: the driver reads the whole answer before it returns, up to the `result_bytes` limit the channel's open answer advertised; an answer above it is treated as malformed. An autocommit `execute` returns at most the server's held-result bound, 1 MiB, of rows. `ExecContext` reads and drops the rows of its answer. A request body above the channel's advertised `request_body_bytes` is refused before it is sent or given a sequence number.
 - **Prepared statements.** `PrepareContext` outside a transaction sends `describe`: the server compiles the statement, executes nothing and reports its parameter count, which `database/sql` then checks. Inside a transaction it sends nothing and the count is unknown, because a stateless describe cannot see the transaction's schema changes. Each execution of the statement sends its SQL again; there are no server-side handles.

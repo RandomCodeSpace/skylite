@@ -325,7 +325,10 @@ func TestAzureRefusesRedirect(t *testing.T) {
 // within their attempts' response-header timeouts; a read's retries back off
 // for several seconds.
 func TestAzureSilentService(t *testing.T) {
-	addr := storagetest.Silent(t, 200*time.Millisecond)
+	storagetest.Silent(t, checkSilentService)
+}
+
+func checkSilentService(t *testing.T, addr string) {
 	t.Setenv("SKYLITE_TEST_AZURE_KEY", "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==")
 	st, err := openAzure(&Azure{Account: "devstoreaccount1", Container: "c", Endpoint: "http://" + addr + "/devstoreaccount1", SharedKeyEnv: "SKYLITE_TEST_AZURE_KEY"})
 	if err != nil {

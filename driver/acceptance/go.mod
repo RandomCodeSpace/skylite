@@ -1,6 +1,6 @@
 module github.com/RandomCodeSpace/skylite/driver/acceptance
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/RandomCodeSpace/skylite v0.0.0

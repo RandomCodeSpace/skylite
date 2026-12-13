@@ -562,6 +562,53 @@ func TestFollowerVFS(t *testing.T) {
 	}
 }
 
+func TestSequentialReadAhead(t *testing.T) {
+	// A scan can fetch an older copy of page 9 and a corrupt page 64
+	// while reading valid neighbors. Neither may be served from the cache.
+	for _, source := range []string{"base", "commit"} {
+		t.Run(source, func(t *testing.T) {
+			st, keys := newStore(t)
+			const ps = 4096
+			h := newHistory(t, st.Store, keys, 21, ps, 32)
+			pages := make(map[uint32][]byte)
+			for pg := uint32(1); pg <= 64; pg++ {
+				pages[pg] = h.bytes(ps)
+			}
+			txn := h.commit(64, pages)
+			key := keys.Commit(h.db, txn)
+			if source == "base" {
+				h.compact(txn)
+				key = h.baseKey(1)
+			}
+			h.flip(key, len(h.read(key))-1)
+			want := h.state(h.commit(64, map[uint32][]byte{9: h.bytes(ps)}))
+			r, err := Open(t.Context(), st, keys, NewCache(1<<20), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := snapshotFile{reader: *r, ctx: t.Context()}
+			st.resetCounts()
+			buf := make([]byte, ps)
+			for i := 1; i < 63; i++ {
+				if _, err := f.ReadAt(buf, int64(i*ps)); err != nil || !bytes.Equal(buf, want[i]) {
+					t.Fatalf("page %d differs from the snapshot: %v", i+1, err)
+				}
+				if i == 3 {
+					if _, n := st.counts(); n != 3*(ps+4) {
+						t.Fatalf("initial reads fetched %d bytes", n)
+					}
+				}
+			}
+			if calls, _ := st.counts(); calls > 10 {
+				t.Errorf("scan made %d storage calls", calls)
+			}
+			if _, err := f.ReadAt(buf, 63*ps); !errors.Is(err, format.ErrChecksum) {
+				t.Fatalf("corrupt neighbor: %v, want checksum failure", err)
+			}
+		})
+	}
+}
+
 func TestFollowerHeader(t *testing.T) {
 	ctx := t.Context()
 	st, keys := newStore(t)

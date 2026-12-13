@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,14 @@ func (c *pconn) run(ctx context.Context, fn func(*sqlite3.Conn) error) error {
 	}
 	_, err := c.ec.Run(ctx, nil, fn)
 	return err
+}
+
+// snapshot pins a leader read inside the server's deferred BEGIN. Only
+// the internal snapshot read can be retried, before any user SQL runs.
+func (c *pconn) snapshot(ctx context.Context, start func() error) (uint64, error) {
+	return c.leader.OptimisticSnapshot(ctx, start, func() error {
+		return c.pc.Privileged(func(db *sqlite3.Conn) error { return db.Exec("ROLLBACK; BEGIN") })
+	})
 }
 
 func (c *pconn) close() error {
@@ -406,7 +415,7 @@ func (s *Server) statement(ctx context.Context, st *stream, d *database, leader 
 	_, err = c.ec.Run(ctx, nil, func(db *sqlite3.Conn) error {
 		var ferr error
 		done, e, keep, ferr = s.run(db, c.pc, func(start func() error) (uint64, error) {
-			return leader.Snapshot(db.GetInterrupt(), start)
+			return c.snapshot(db.GetInterrupt(), start)
 		}, req, st)
 		return ferr
 	})
@@ -574,6 +583,7 @@ func (s *Server) run(db *sqlite3.Conn, pc *sqlpolicy.Conn, snapshot func(func() 
 			done = &wire.Done{Kind: wire.DoneDescribe, Txn: int64(snap), ParamCount: int64(len(names))} //nolint:gosec // transaction numbers stay below 2^63 (ADR 0005, requirement 13)
 			return nil
 		}
+		st.w.Header().Set(wire.SnapshotHeader, strconv.FormatUint(snap, 10))
 		st.start() // the statement started executing: status 200
 		if err := bind(req, req.Args, stmt); err != nil {
 			return err
@@ -664,8 +674,7 @@ func timeoutError(limit time.Duration) *wire.Error {
 // the refusal matches ErrRetry and marks nothing.
 func (s *Server) engineError(d *database, leader *engine.Leader, err error) *wire.Error {
 	switch {
-	case errors.Is(err, engine.ErrTailBound) && !errors.Is(err, engine.ErrRetry):
-		d.tail.Store(leader)
+	case s.blockedTail(d, leader, err):
 		return wire.NewError(wire.CodeMaintenance, fmt.Sprintf("the database's log is at its tail bound of %d commits and the leader cannot compact it, so it serves no reads or writes of it", s.engine.TailBound))
 	case errors.Is(err, engine.ErrTailBound):
 		return wire.NewError(wire.CodeMaintenance, fmt.Sprintf("the database's log is at its tail bound of %d commits until a compaction clears it; retry", s.engine.TailBound))

@@ -144,7 +144,12 @@ func config(dir string) (string, error) {
 
 // create creates database "gorm" and waits until the server leads it.
 func create() error {
-	req, _ := http.NewRequest(http.MethodPut, endpoint+"/v1/databases/gorm", strings.NewReader("{}"))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint+"/v1/databases/gorm", strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
@@ -157,13 +162,15 @@ func create() error {
 	}
 	db := open()
 	defer func() { _ = db.Close() }()
-	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		err := db.Ping()
+	for {
+		err := db.PingContext(ctx)
 		if err == nil {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ctx.Done():
 			return fmt.Errorf("the server does not lead the database: %w", err)
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }

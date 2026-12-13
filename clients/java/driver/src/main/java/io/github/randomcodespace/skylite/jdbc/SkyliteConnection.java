@@ -523,7 +523,7 @@ final class SkyliteConnection implements Connection, Exchange.Owner {
             i--;
         }
         for (int j = i + 1; i >= 0 && j < savepoints.size(); j++) {
-            if (savepoints.get(j).sql().equals(savepoints.get(i).sql())) {
+            if (savepoints.get(j).lookupName.equals(savepoints.get(i).lookupName)) {
                 i = -1; // shadowed: SQLite would act on the later savepoint of that name
             }
         }
@@ -541,15 +541,27 @@ final class SkyliteConnection implements Connection, Exchange.Owner {
     private static final class SkyliteSavepoint implements Savepoint {
         private final int id;
         private final String name;
+        private final String lookupName;
 
         SkyliteSavepoint(int id, String name) {
             this.id = id;
             this.name = name;
+            // SQLite folds only ASCII letters, even in quoted identifiers.
+            char[] key = sqlName().toCharArray();
+            for (int i = 0; i < key.length; i++) {
+                if (key[i] >= 'A' && key[i] <= 'Z') {
+                    key[i] = Character.toLowerCase(key[i]);
+                }
+            }
+            lookupName = new String(key);
+        }
+
+        private String sqlName() {
+            return name != null ? name : "skylite_savepoint_" + id;
         }
 
         String sql() {
-            String n = name != null ? name : "skylite_savepoint_" + id;
-            return '"' + n.replace("\"", "\"\"") + '"';
+            return '"' + sqlName().replace("\"", "\"\"") + '"';
         }
 
         @Override

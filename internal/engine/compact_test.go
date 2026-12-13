@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"testing"
 
 	"github.com/RandomCodeSpace/skylite/internal/format"
@@ -27,6 +28,38 @@ func (h *history) adopt(a anchor) {
 func (h *history) office() Office {
 	m, _ := h.manifest()
 	return Office{DB: m.DB, Epoch: m.Epoch, Nonce: m.Nonce}
+}
+
+type fencingScan struct {
+	storage.Store
+	h *history
+}
+
+func (s fencingScan) ListPages(_ context.Context, _ string) iter.Seq2[[]storage.Entry, error] {
+	return func(yield func([]storage.Entry, error) bool) {
+		for _, tag := range []uint64{1, 2} {
+			if tag == 2 {
+				s.h.swapEpoch()
+			}
+			if !yield([]storage.Entry{{Key: s.h.keys.Base(s.h.db, 0, 1, tag)}}, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestGarbageChecksEveryPage(t *testing.T) {
+	st, keys, h := faultHistory(t)
+	h.compact(h.head())
+	scan := fencingScan{st.Store, h}
+	o := h.office()
+	if got, err := findGarbage(t.Context(), scan, keys, o, 1); err != nil || len(got) != 1 || h.office() != o {
+		t.Fatalf("did not stop at the limit: %v, %v", got, err)
+	}
+	got, err := findGarbage(t.Context(), scan, keys, o, 2)
+	if !errors.Is(err, ErrFenced) || len(got) != 1 || got[0] != keys.Base(h.db, 0, 1, 1) {
+		t.Fatalf("across an epoch change: %v, %v", got, err)
+	}
 }
 
 // compactModel runs one compaction attempt to target through st, from the

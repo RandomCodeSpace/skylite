@@ -23,8 +23,9 @@
 // transaction that holds it, else from the page's group object in the base,
 // else as zeros: a group the manifest gives no object, or a page that was
 // beyond the database size at some commit after its last write, reads as
-// zeros. Each page costs one ranged read of its record, verified by the
-// record's checksum, which binds it to its page, object and database. Every
+// zeros. A miss costs one ranged read. On sequential SQLite reads the range
+// can contain adjacent records in the same object. Each cached record's
+// checksum binds it to its page, object and database. Every
 // header read is checked against its key, every object against the database
 // identifier, and every log object's version token is pinned when it is
 // indexed and checked on every later read of it that reaches storage; a
@@ -244,11 +245,15 @@ func (r *Reader) PageSize() uint32 { return r.a.m.PageSize }
 // the returned slice. On an error the reader stays at Txn and can be used
 // again.
 func (r *Reader) ReadPage(ctx context.Context, pgno uint32) ([]byte, error) {
+	return r.readPage(ctx, pgno, false)
+}
+
+func (r *Reader) readPage(ctx context.Context, pgno uint32, sequential bool) ([]byte, error) {
 	if pgno == 0 || pgno > r.size {
 		return nil, fmt.Errorf("%w: page %d of %d at transaction %d", ErrPageRange, pgno, r.size, r.txn)
 	}
 	for {
-		body, err := r.readPage(ctx, pgno)
+		body, err := r.fetch(ctx, r.locate(pgno), pgno, int64(r.a.m.PageSize), sequential)
 		var stale *staleError
 		if !errors.As(err, &stale) {
 			if err != nil {
@@ -582,8 +587,7 @@ func (p *prefetch) stop() {
 // source is where a page is read from: a commit's entry, a base object, or
 // neither, for zeros.
 type source struct {
-	c    *commit
-	e    format.PageEntry
+	pageLoc
 	base format.BaseHeader // Txn is 0 if the page is not in a base object
 }
 
@@ -591,7 +595,7 @@ type source struct {
 // only the index, never storage.
 func (r *Reader) locate(pgno uint32) source {
 	if loc, ok := r.pages[pgno]; ok && r.current(pgno, loc.c.h.Txn) {
-		return source{c: loc.c, e: loc.c.entries[loc.i]}
+		return source{pageLoc: loc}
 	}
 	m := r.a.m
 	if pgno > r.baseLimit {
@@ -605,13 +609,10 @@ func (r *Reader) locate(pgno uint32) source {
 	return source{base: format.BaseHeader{DB: m.DB, PageSize: m.PageSize, GroupSize: m.GroupSize, Group: g, Txn: ref.Txn, Tag: ref.Tag}}
 }
 
-// readPage returns page pgno, which is in range, possibly shared with the
-// cache.
-func (r *Reader) readPage(ctx context.Context, pgno uint32) ([]byte, error) {
-	return r.fetch(ctx, r.locate(pgno), pgno, int64(r.a.m.PageSize))
-}
-
-func (r *Reader) basePage(ctx context.Context, h format.BaseHeader, pgno uint32) ([]byte, error) {
+// A scan may fetch consecutive records of the same object. The requested
+// record must pass all normal checks. Cache only verified neighbors, which
+// a later lookup can use only if the index still selects this exact source.
+func (r *Reader) basePage(ctx context.Context, h format.BaseHeader, pgno, span uint32) ([]byte, error) {
 	off, n, err := h.PageRange(pgno)
 	if err != nil {
 		return nil, err
@@ -622,7 +623,8 @@ func (r *Reader) basePage(ctx context.Context, h format.BaseHeader, pgno uint32)
 	if body, ok := r.cache.get(ck); ok {
 		return body, nil
 	}
-	b, info, err := r.getRange(ctx, key, off, n)
+	span = min(span, h.GroupSize-(pgno-1)%h.GroupSize, format.MaxPages-pgno+1)
+	b, info, err := r.getRange(ctx, key, off, int64(span)*n)
 	switch {
 	case errors.Is(err, storage.ErrNotFound):
 		return nil, &staleError{group: h.Group, ref: format.GroupRef{Txn: h.Txn, Tag: h.Tag}}
@@ -631,21 +633,37 @@ func (r *Reader) basePage(ctx context.Context, h format.BaseHeader, pgno uint32)
 	case info.Size != h.Size():
 		return nil, fmt.Errorf("%w: base object %s is %d bytes, want %d", ErrCorrupt, key, info.Size, h.Size())
 	}
-	body, err := format.DecodeBasePage(h, pgno, b)
+	body, err := format.DecodeBasePage(h, pgno, b[:n])
 	if err != nil {
 		return nil, fmt.Errorf("engine: base object %s: %w", key, err)
 	}
 	r.cache.put(ck, body)
+	for i := uint32(1); i < span; i++ {
+		pos := int64(i) * n
+		extra, err := format.DecodeBasePage(h, pgno+i, b[pos:pos+n])
+		if err != nil {
+			break
+		}
+		r.cache.put(cacheKey(key, "", off+pos), extra)
+	}
 	return body, nil
 }
 
-func (r *Reader) commitPage(ctx context.Context, c *commit, e format.PageEntry) ([]byte, error) {
+func (r *Reader) commitPage(ctx context.Context, loc pageLoc, span uint32) ([]byte, error) {
+	c := loc.c
+	es := c.entries[loc.i:]
+	e := es[0]
 	off := int64(e.Offset) //nolint:gosec // DecodeCommitTable bounds it by MaxCommitSize
 	ck := cacheKey(c.key, c.version, off)
 	if body, ok := r.cache.get(ck); ok {
 		return body, nil
 	}
-	b, info, err := r.getRange(ctx, c.key, off, int64(e.Length))
+	count := 1
+	for count < int(span) && count < len(es) && es[count].Pgno == es[count-1].Pgno+1 {
+		count++
+	}
+	n := int64(e.Length)
+	b, info, err := r.getRange(ctx, c.key, off, int64(count)*n)
 	switch {
 	case errors.Is(err, storage.ErrNotFound):
 		return nil, fmt.Errorf("%w: commit %d deleted", ErrCorrupt, c.h.Txn)
@@ -654,11 +672,22 @@ func (r *Reader) commitPage(ctx context.Context, c *commit, e format.PageEntry) 
 	case info.Version != c.version:
 		return nil, &staleError{txn: c.h.Txn}
 	}
-	body, err := format.DecodeCommitPage(c.h, e, b)
+	if int64(len(b)) != int64(count)*n {
+		return nil, fmt.Errorf("%w: short commit %d at page %d", ErrCorrupt, c.h.Txn, e.Pgno)
+	}
+	body, err := format.DecodeCommitPage(c.h, e, b[:n])
 	if err != nil {
 		return nil, fmt.Errorf("engine: commit %d: %w", c.h.Txn, err)
 	}
 	r.cache.put(ck, body)
+	for i := 1; i < count; i++ {
+		pos := int64(i) * n
+		extra, err := format.DecodeCommitPage(c.h, es[i], b[pos:pos+n])
+		if err != nil {
+			break
+		}
+		r.cache.put(cacheKey(c.key, c.version, off+pos), extra)
+	}
 	return body, nil
 }
 

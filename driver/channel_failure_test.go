@@ -136,7 +136,13 @@ func TestLostPrepare(t *testing.T) {
 		refuse(w, ww, wire.NewError(wire.CodeChannelLost, "ended"))
 	}))
 	db := openDB(t, f.config())
-	tx, err := db.Begin()
+	// Ping the same connection that lost the transaction.
+	c, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	tx, err := c.BeginTx(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,10 +150,17 @@ func TestLostPrepare(t *testing.T) {
 	if _, err = tx.Exec("insert into t values(1)"); !errors.Is(err, ErrTransactionLost) {
 		t.Fatal(err)
 	}
+	waitFor(t, f, "cancel close")
+	before := len(f.lastCalls())
 	if _, err = tx.Prepare("select 1"); !errors.Is(err, ErrTransactionLost) {
 		t.Errorf("lost tx.Prepare returned %v", err)
 	}
-	waitFor(t, f, "cancel close")
+	if err = c.PingContext(t.Context()); !errors.Is(err, ErrTransactionLost) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Errorf("lost connection Ping returned %v", err)
+	}
+	if calls := f.lastCalls(); len(calls) != before {
+		t.Errorf("lost transaction sent a new request: %s", kinds(calls))
+	}
 }
 
 func TestInvalidIsolation(t *testing.T) {

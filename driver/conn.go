@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/RandomCodeSpace/skylite/internal/wire"
@@ -66,8 +67,10 @@ func (cn *conn) ResetSession(context.Context) error {
 
 // response is a response being read.
 type response struct {
-	r    *wire.Reader
-	body io.ReadCloser
+	r        *wire.Reader
+	body     io.ReadCloser
+	snapshot int64 // zero for a server without the query snapshot header
+	minTxn   int64 // the minimum sent on this stateless attempt
 }
 
 // send sends a stateless request and returns its response once its headers
@@ -94,7 +97,16 @@ func (cn *conn) send(ctx context.Context, kind wire.Kind, call *wire.Call) (*res
 	if err != nil {
 		return nil, err
 	}
-	return cn.c.roundTrip(req, done)
+	rs, err := cn.c.roundTrip(req, done)
+	if err != nil {
+		return nil, err
+	}
+	rs.minTxn = call.MinTxn
+	if rs.snapshot != 0 && rs.snapshot < rs.minTxn {
+		_ = rs.body.Close()
+		return nil, fmt.Errorf("%w: query snapshot below min_txn", wire.ErrMalformed)
+	}
+	return rs, nil
 }
 
 // request builds a request of kind with body, and its bearer token. Its
@@ -130,12 +142,21 @@ func (c *Connector) roundTrip(req *http.Request, done wire.DoneKind) (*response,
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("skylite: the answer (HTTP status %d) has no Skylite-Protocol: 1 header, so it is not from a skylite server", resp.StatusCode)
 	}
+	var snapshot int64
+	if v := resp.Header.Values(wire.SnapshotHeader); done == wire.DoneQuery && len(v) != 0 {
+		n, err := strconv.ParseInt(v[0], 10, 64)
+		if len(v) != 1 || err != nil || n < 1 || strconv.FormatInt(n, 10) != v[0] {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("%w: invalid %s", wire.ErrMalformed, wire.SnapshotHeader)
+		}
+		snapshot = n
+	}
 	r, err := wire.NewReader(resp.Body, done, maxFrame)
 	if err != nil {
 		_ = resp.Body.Close()
 		return nil, err
 	}
-	return &response{r: r, body: resp.Body}, nil
+	return &response{r: r, body: resp.Body, snapshot: snapshot}, nil
 }
 
 // validBearer reports whether s can be sent as a bearer token: printable
@@ -158,6 +179,9 @@ func (rs *response) next() (*wire.Frame, error) {
 	f, err := rs.r.Next()
 	if err != nil {
 		return nil, fmt.Errorf("skylite: reading the response: %w", err)
+	}
+	if f.Kind == wire.FrameDone && (f.Done.Txn < rs.minTxn || rs.snapshot != 0 && f.Done.Txn != rs.snapshot) {
+		return nil, fmt.Errorf("%w: done.txn inconsistent with min_txn or %s", wire.ErrMalformed, wire.SnapshotHeader)
 	}
 	return f, nil
 }
@@ -197,6 +221,7 @@ func (cn *conn) QueryContext(ctx context.Context, query string, args []driver.Na
 		}
 		r := &rows{c: cn.c, rs: rs, cancel: cancel}
 		if f.Kind == wire.FrameColumns {
+			cn.c.raise(rs.snapshot)
 			r.cols = f.Columns
 		} else {
 			r.end(f.Done) // a pure read without result columns
@@ -416,30 +441,33 @@ func (r *rows) Columns() []string {
 	return names
 }
 
-// Close releases the response. Before its end, it first reads on, up to
-// drainBytes and drainWait, for the done frame: database/sql closes a
-// QueryRow's rows after the first, and only the done frame carries the txn
-// of the state read, which the watermark must reach so that no later read
-// of the pool sees an older state (ADR 0005 decision 5).
+// Close releases the response. Older servers report the snapshot only
+// in done. Bound the drain there, and fail QueryRow.Scan if the read
+// cannot be accounted for in the pool's watermark.
 func (r *rows) Close() error {
 	if r.rs == nil {
 		return nil
 	}
 	defer r.cancel()
-	if r.done == nil {
+	if r.done == nil && r.rs.snapshot == 0 {
 		t := time.AfterFunc(drainWait, r.cancel)
-		r.rs.r.LimitResult(r.rs.r.Result() + drainBytes)
+		defer t.Stop()
+		r.rs.r.LimitRemaining(drainBytes)
 		for {
-			f, err := r.rs.r.Next()
-			if err != nil || f.Kind == wire.FrameError {
-				break
+			f, err := r.rs.next()
+			if err != nil {
+				_ = r.rs.body.Close()
+				return fmt.Errorf("skylite: cannot verify the snapshot while closing rows: %w", err)
+			}
+			if f.Kind == wire.FrameError {
+				_ = r.rs.body.Close()
+				return serverError(f.Error)
 			}
 			if f.Kind == wire.FrameDone {
 				r.end(f.Done)
 				break
 			}
 		}
-		t.Stop()
 	}
 	return r.rs.body.Close()
 }

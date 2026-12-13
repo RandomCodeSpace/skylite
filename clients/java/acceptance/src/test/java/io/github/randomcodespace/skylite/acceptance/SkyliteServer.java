@@ -152,7 +152,7 @@ public class SkyliteServer implements LauncherSessionListener {
 
     private static void run(ProcessBuilder pb, String what) throws Exception {
         Map<String, String> env = pb.environment();
-        env.putIfAbsent("GOTOOLCHAIN", "go1.26.11");
+        env.putIfAbsent("GOTOOLCHAIN", "go1.26.12");
         env.put("GOFLAGS", "-buildvcs=false");
         env.put("CGO_ENABLED", "0");
         Process p = pb.redirectErrorStream(true).start();

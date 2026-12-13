@@ -372,6 +372,25 @@ func TestReaderLimitsResult(t *testing.T) {
 	}
 }
 
+func TestReaderDrainLimit(t *testing.T) {
+	const body = `{"keepalive":{}}` + "\n" + `{"done":{"txn":7,"read_only":true,"last_insert_rowid":0,"rows_affected":0}}` + "\n"
+	for _, n := range []int{0, len(body) - 1, len(body)} {
+		r, err := NewReader(strings.NewReader(body), DoneQuery, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.LimitRemaining(n)
+		f, err := r.Next()
+		if n == len(body) {
+			if err != nil || f.Kind != FrameDone {
+				t.Fatalf("exact bound: %v, %v", f, err)
+			}
+		} else if !errors.Is(err, ErrMalformed) {
+			t.Fatalf("limit %d: %v", n, err)
+		}
+	}
+}
+
 // TestReaderBoundsParamsWhileParsing checks that a params frame is refused at
 // its 1,025th name, before that name is parsed: the name here is not a string,
 // which would be the error if it were.
