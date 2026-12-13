@@ -749,6 +749,46 @@ func TestCollectorAfterEpochSwapLeavesOffice(t *testing.T) {
 	}
 }
 
+// Installing a compacted manifest must not turn the next scan into one
+// storage round trip per page when the rewritten groups fit in the cache.
+func TestCompactionKeepsPagesWarm(t *testing.T) {
+	quietCompaction(t)
+	st, keys, o := newDatabase(t, 4096)
+	cfg := testConfig()
+	l := lead(t, st, keys, o, cfg)
+	c := open(t, l)
+	ctx := t.Context()
+	mustRun(t, c, "CREATE TABLE t(x)")
+	for _, sql := range []string{
+		"INSERT INTO t VALUES (randomblob(300000))", // full and partial groups
+		"INSERT INTO t VALUES ('second')",           // mix old and new pages
+	} {
+		mustRun(t, c, sql)
+		if err := compactNow(l); err != nil {
+			t.Fatal(err)
+		}
+		warm, err := Open(ctx, st, keys, cfg.Cache, l.Head())
+		if err != nil || warm.a.m.Txn != l.Head() || warm.Size() <= warm.a.m.GroupSize {
+			t.Fatalf("expected a multi-group manifest at the head, got %v", err)
+		}
+		cold, err := Open(ctx, st.Store, keys, nil, l.Head())
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.resetCounts()
+		for pg := uint32(1); pg <= warm.Size(); pg++ {
+			got, err := warm.ReadPage(ctx, pg)
+			want, coldErr := cold.ReadPage(ctx, pg)
+			if err != nil || coldErr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("page %d at %d differs from storage: %v, %v", pg, warm.Txn(), err, coldErr)
+			}
+		}
+		if n, _, _ := st.counts(); n != 0 {
+			t.Fatalf("scan after compaction fetched %d objects for %d pages", n, warm.Size())
+		}
+	}
+}
+
 // Covers: decision 8, a leader's own read around its own compaction: a
 // main-file read that located a page in a commit, and whose ranged read
 // lands after the leader compacted past that commit and retired it, locates

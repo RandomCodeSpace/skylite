@@ -28,13 +28,17 @@ import (
 // holdStore holds the creates of commit objects while a gate is set.
 type holdStore struct {
 	storage.Store
-	mu      sync.Mutex
-	gate    *gate
-	unknown atomic.Bool // a held create whose context ended has an unknown outcome
-	frozen  atomic.Bool // manifest replaces fail, so no compaction publishes
+	mu       sync.Mutex
+	gate     *gate
+	unknown  atomic.Bool // a held create whose context ended has an unknown outcome
+	frozen   atomic.Bool // manifest replaces fail, so no compaction publishes
+	tooLarge atomic.Bool // compaction can no longer publish a manifest
 }
 
 func (s *holdStore) Replace(ctx context.Context, key, version string, body io.Reader) (string, error) {
+	if s.tooLarge.Load() && strings.HasSuffix(key, "/manifest") {
+		return "", format.ErrManifestTooLarge
+	}
 	if s.frozen.Load() && strings.HasSuffix(key, "/manifest") {
 		return "", errors.New("manifest frozen by the test")
 	}
@@ -685,6 +689,33 @@ func TestBehindOnDeposedLeader(t *testing.T) {
 	}
 }
 
+// A successful final write can fill the tail. Readiness must observe a
+// permanent compaction refusal even before another request encounters it.
+func TestReadyBeforeFirstTailRefusal(t *testing.T) {
+	e, hs := newChanEnv(t, func(e *env) { e.s.engine.TailBound = 6 })
+	hs.tooLarge.Store(true)
+	tok := e.open(t, "writer")
+	for seq := int64(1); seq <= 4; seq++ { // creation and the epoch bump account for two
+		a := e.post(t, "channel", "writer", ex(tok, seq, fmt.Sprintf("CREATE TABLE t%d(a)", seq)))
+		if a.done() == nil {
+			t.Fatalf("write %d: %d %v", seq, a.status, a.frames)
+		}
+	}
+	l := e.leader(t)
+	waitReplica(t, func() bool {
+		err := l.Admits()
+		return errors.Is(err, engine.ErrTailBound) && !errors.Is(err, engine.ErrRetry)
+	}, 5*time.Second, "the leader did not report the permanent tail bound")
+	for range 2 {
+		if e.s.ready() {
+			t.Fatal("still ready before the first refused request")
+		}
+	}
+	if n := strings.Count(e.logs.String(), `"msg":"database cannot compact past its tail bound"`); n != 1 {
+		t.Fatalf("logged the permanent veto %d times, want once", n)
+	}
+}
+
 func TestTailBoundRefusal(t *testing.T) {
 	// Creation and the epoch bump take two of the eight. No compaction
 	// publishes, so the bound stays.
@@ -940,8 +971,13 @@ func (e *env) who(tok string) string {
 // busy; none is refused overloaded for want of a connection.
 func TestWritersBeyondConnectionQuota(t *testing.T) {
 	l := newLockEnv(t, func(e *env) { e.s.limits.LockWaitMS = 1000 })
+	for n := 1; n <= l.e.s.chl.waitersBy; n++ {
+		t.Run(fmt.Sprint(n), func(t *testing.T) { l.checkWaitingWriters(t, n) })
+	}
+}
+
+func (l *lockEnv) checkWaitingWriters(t *testing.T, n int) {
 	e := l.e
-	n := 3 * e.s.pool.perPrincipal
 	toks := make([]string, n)
 	for i := range toks {
 		toks[i] = e.open(t, "writer")

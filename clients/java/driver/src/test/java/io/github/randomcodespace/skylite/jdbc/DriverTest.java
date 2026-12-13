@@ -138,6 +138,16 @@ class DriverTest {
         fake.responder = (r, ex) -> FakeServer.send(ex, 200, frames);
     }
 
+    void snapshot(String... values) {
+        FakeServer.Responder send = fake.responder;
+        fake.responder = (r, ex) -> {
+            for (String value : values) {
+                ex.getResponseHeaders().add("Skylite-Snapshot-Txn", value);
+            }
+            send.respond(r, ex);
+        };
+    }
+
     // ---- requests ----
 
     @Test
@@ -181,13 +191,83 @@ class DriverTest {
 
     @Test
     void theWatermarkNeverGoesDown() throws Exception {
-        answer("{\"columns\":[]}", FakeServer.done(9));
-        try (Connection c = connect(); Statement s = c.createStatement()) {
-            s.executeQuery("SELECT 1").next();
-            answer("{\"columns\":[]}", FakeServer.done(3));
-            s.executeQuery("SELECT 1").next();
+        answer(COLUMN_X, FakeServer.done(3));
+        snapshot("3");
+        try (Connection c = connect(); Statement s = c.createStatement(); Statement other = c.createStatement();
+                ResultSet first = s.executeQuery("SELECT 1")) {
+            answer(COLUMN_X, FakeServer.done(9));
+            assertFalse(other.executeQuery("SELECT 1").next());
+            assertFalse(first.next()); // its minimum was 0, even though another read has since seen 9
             s.executeQuery("SELECT 1").close();
             assertEquals("{\"sql\":\"SELECT 1\",\"min_txn\":9}", fake.last().bodyText());
+        }
+    }
+
+    @Test
+    void aQuerySharesItsSnapshotBeforeTheFirstRowEvenIfClosedEarly() throws Exception {
+        answer(COLUMN_X, "[1]", FakeServer.done(Long.MAX_VALUE));
+        snapshot(Long.toString(Long.MAX_VALUE));
+        try (Connection c = connect(); Statement s = c.createStatement();
+                Connection c2 = connect(); Statement other = c2.createStatement()) {
+            try (ResultSet rs = s.executeQuery("SELECT x")) {
+                other.executeQuery("SELECT x").close();
+                assertTrue(fake.last().bodyText().contains("\"min_txn\":" + Long.MAX_VALUE));
+                assertTrue(rs.next());
+            }
+            assertTrue(s.executeQuery("SELECT x").next());
+            assertTrue(fake.last().bodyText().contains("\"min_txn\":" + Long.MAX_VALUE));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "0", "01", "-1", "+1", "1x", "1, 1", "9223372036854775808"})
+    void rejectsMalformedSnapshotBeforePublishingColumns(String header) throws Exception {
+        answer(COLUMN_X, "[1]", FakeServer.done(1));
+        snapshot(header);
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            assertEquals("08S01", fails(SQLException.class, () -> s.executeQuery("SELECT x")).getSQLState());
+            assertNull(s.getResultSet());
+        }
+    }
+
+    @Test
+    void duplicateSnapshotReleasesTheResponse() throws Exception {
+        CountDownLatch gone = endlessRows();
+        snapshot("1", "1");
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            assertEquals("08S01", fails(SQLException.class, () -> s.executeQuery("SELECT x")).getSQLState());
+            assertTrue(gone.await(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void aQueryCannotGoBelowItsRequestedMinimumWithOrWithoutTheHeader() throws Exception {
+        answer(FakeServer.done(9));
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            assertFalse(s.execute("SELECT 1"));
+            answer(COLUMN_X, FakeServer.done(8));
+            snapshot("8");
+            assertEquals("08S01", fails(SQLException.class, () -> s.executeQuery("SELECT x")).getSQLState());
+            answer(COLUMN_X, FakeServer.done(8));
+            try (ResultSet rs = s.executeQuery("SELECT x")) {
+                assertEquals("08S01", fails(SQLException.class, rs::next).getSQLState());
+            }
+        }
+    }
+
+    @Test
+    void theQueryTerminalHasToMatchTheSnapshotWithAndWithoutColumns() throws Exception {
+        answer(COLUMN_X, "[1]", FakeServer.done(10));
+        snapshot("9");
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            try (ResultSet rs = s.executeQuery("SELECT x")) {
+                assertTrue(rs.next());
+                assertEquals("08S01", fails(SQLException.class, rs::next).getSQLState());
+            }
+            answer(FakeServer.done(9));
+            snapshot("10");
+            assertEquals("08S01", fails(SQLException.class, () -> s.execute("SELECT 1")).getSQLState());
+            assertTrue(fake.last().bodyText().contains("\"min_txn\":9"));
         }
     }
 
@@ -236,6 +316,21 @@ class DriverTest {
         bad.setProperty("tokenProvider", String.class.getName());
         fails(SQLNonTransientConnectionException.class, () -> connect(bad));
         assertEquals(0, fake.requests.size());
+    }
+
+    @Test
+    void restoresTheInterruptFlagWhenTokenLookupIsInterrupted() throws Exception {
+        Properties p = props();
+        p.put("tokenProvider", (TokenProvider) () -> {
+            throw new InterruptedException();
+        });
+        try (Connection c = connect(p); Statement s = c.createStatement()) {
+            assertFalse(Thread.currentThread().isInterrupted());
+            fails(SQLInvalidAuthorizationSpecException.class, () -> s.executeQuery("SELECT 1"));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test
@@ -452,12 +547,83 @@ class DriverTest {
     @Test
     void maxRowsStopsReading() throws Exception {
         answer("{\"columns\":[{\"name\":\"x\"}]}", "[1]", "[2]", "[3]", FakeServer.done(1));
+        snapshot("1");
         try (Connection c = connect(); Statement s = c.createStatement()) {
             s.setMaxRows(2);
             try (ResultSet rs = s.executeQuery("SELECT x")) {
                 assertTrue(rs.next());
                 assertTrue(rs.next());
                 assertFalse(rs.next());
+            }
+        }
+    }
+
+    @Test
+    void aCappedChannelResultAlreadyHasItsTerminal() throws Exception {
+        channel(COLUMN_X + "\n[1]\n[2]\n" + FakeServer.executed(1, "open", 0, 0), FakeServer.stepped(2));
+        snapshot("invalid"); // only /query uses the header
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            c.setAutoCommit(false);
+            s.setMaxRows(1);
+            try (ResultSet rs = s.executeQuery("SELECT x")) {
+                assertTrue(rs.next());
+                assertFalse(rs.next());
+            }
+            c.commit();
+        }
+    }
+
+    @Test
+    void aLegacyQueryAtExactlyMaxRowsStillReadsTheTerminal() throws Exception {
+        answer(COLUMN_X, "[1]", FakeServer.done(7));
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.setMaxRows(1);
+            try (ResultSet rs = s.executeQuery("SELECT x")) {
+                assertTrue(rs.next());
+                assertFalse(rs.next());
+            }
+            s.executeQuery("SELECT x").close();
+            assertTrue(fake.last().bodyText().contains("\"min_txn\":7"));
+        }
+    }
+
+    @Test
+    void aLegacyQueryBeyondMaxRowsIsIncompleteAndReleased() throws Exception {
+        CountDownLatch gone = endlessRows();
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.setQueryTimeout(5);
+            s.setMaxRows(1);
+            try (ResultSet rs = s.executeQuery("SELECT x")) {
+                assertTrue(rs.next());
+                SQLException e = fails(SQLException.class, rs::next);
+                assertEquals("08S01", e.getSQLState());
+                assertTrue(e.getMessage().contains("incomplete"));
+                assertTrue(gone.await(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void maxRowsBoundsTheWaitForALegacyTerminalOnly(boolean withSnapshot) throws Exception {
+        stallAfterOneRow();
+        if (withSnapshot) {
+            snapshot("1");
+        }
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.setMaxRows(1);
+            try (ResultSet rs = s.executeQuery("SELECT x")) {
+                assertTrue(rs.next());
+                long start = System.nanoTime();
+                if (withSnapshot) {
+                    assertFalse(rs.next());
+                } else {
+                    SQLException e = fails(SQLException.class, rs::next);
+                    assertEquals("08S01", e.getSQLState());
+                    assertTrue(e.getMessage().contains("incomplete"));
+                }
+                assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(8));
+                assertFalse(c.isClosed());
             }
         }
     }
@@ -519,10 +685,13 @@ class DriverTest {
         };
     }
 
-    @Test
-    void cancelEndsARunningResultSet() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void cancelEndsARunningResultSet(int maxRows) throws Exception {
         stallAfterOneRow();
-        try (Connection c = connect(); Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT x")) {
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.setMaxRows(maxRows);
+            ResultSet rs = s.executeQuery("SELECT x");
             assertTrue(rs.next());
             Thread.ofVirtual().start(() -> {
                 try {
@@ -958,8 +1127,10 @@ class DriverTest {
             Savepoint mid = c.setSavepoint("mid");
             Savepoint later = c.setSavepoint("x");
             Savepoint unnamed = c.setSavepoint(); // sent as skylite_savepoint_1
-            c.setSavepoint("skylite_savepoint_1");
+            c.setSavepoint("SKYLITE_SAVEPOINT_1");
             assertEquals("3B001", fails(SQLNonTransientException.class, () -> c.rollback(older)).getSQLState());
+            assertEquals("3B001", fails(SQLNonTransientException.class,
+                    () -> c.releaseSavepoint(unnamed)).getSQLState());
             assertEquals("3B001", fails(SQLNonTransientException.class, () -> c.rollback(unnamed)).getSQLState());
             assertEquals("3B001", fails(SQLNonTransientException.class, () -> c.rollback(permissive)).getSQLState());
             assertEquals(5, channelBodies().size(), channelBodies().toString());

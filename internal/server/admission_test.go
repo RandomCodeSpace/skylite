@@ -1,12 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -323,6 +326,47 @@ func TestRefreshWaitHoldsNoPlace(t *testing.T) {
 	}
 	e.admitted(t, &e.s.refreshes, "", 0)
 	e.admitted(t, &e.s.requests, "", 0)
+}
+
+type stalledResponse struct {
+	*httptest.ResponseRecorder
+	writing, resume chan struct{}
+}
+
+func (w stalledResponse) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte(`{"done":`)) {
+		close(w.writing)
+		<-w.resume
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestBodyChargeUntilResponseEnds(t *testing.T) {
+	e := newQueryEnv(t, nil)
+	r := httptest.NewRequest(http.MethodPost, "/v1/databases/d/query", strings.NewReader(q("SELECT 1")))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Content-Length", strconv.FormatInt(r.ContentLength, 10))
+	r.Header.Set("Authorization", "Bearer "+e.sig.token(t, "reader"))
+	w := stalledResponse{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		e.s.ServeHTTP(w, r)
+	}()
+	select {
+	case <-returned:
+		t.Fatalf("no done frame: %d %s", w.Code, w.Body)
+	case <-w.writing:
+	}
+	want := 8 * r.ContentLength
+	if used, by := e.bodyCharge(); used != want || by[testIssuer+"\x00reader"] != want {
+		t.Errorf("writing done: %d charged, %v, want the reader's %d", used, by, want)
+	}
+	close(w.resume)
+	<-returned
+	if used, by := e.bodyCharge(); used != 0 || len(by) != 0 {
+		t.Errorf("after response: %d still charged, %v", used, by)
+	}
 }
 
 // TestLargeFrameWaitsForRoom: a row larger than the frame size is charged

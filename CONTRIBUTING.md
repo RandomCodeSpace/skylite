@@ -40,7 +40,7 @@ You need Go on the 1.26 line, at or above the version in `go.mod`, and
 1.26 release. Do not use a toolchain newer than 1.27.1: that is the newest
 one this project is permitted to use, and CI stays on 1.26 because
 `govulncheck` reports standard-library advisories against 1.27.1. The `make`
-targets select Go 1.26.11 unless `GOTOOLCHAIN` is already set.
+targets select Go 1.26.12 unless `GOTOOLCHAIN` is already set.
 
 | Command                 | What it runs                                                                            |
 |-------------------------|-----------------------------------------------------------------------------------------|
@@ -70,17 +70,26 @@ no CodeQL workflow in this repository.
 
 `make perf` runs the load generator, `TestPerf` in `driver/acceptance`,
 against a `skylite serve` built from this tree, through the Go driver with one
-principal: autocommit inserts at 1 to 64 workers, transactions of 100
-inserts, an 8 MiB transaction, point selects at 1 to 64 workers and a full
-scan. It prints one `PERF` line per phase with ops/s, errors and latency
-percentiles, and takes about three minutes. It uses a local store; to run it
-on Azure, set `SKYLITE_PERF_PREFIX` to a fresh prefix, `SKYLITE_PERF_CONTAINER`
+principal. It measures single inserts at 1 to 64 workers, 100 and 256 rows
+in one statement, transactions of 100 individual inserts, an 8 MiB
+transaction, point selects at 1 to 64 workers and a full scan. Each
+`PERF` line shows ops/s, errors and latency percentiles. One write
+operation is one transaction. Multiply by the rows per transaction to get
+rows/s. The run takes about three minutes and fails on any operation error,
+missing row, row count mismatch or incorrect total payload size.
+
+`make perf-azurite` runs the same workload against a fresh Azurite blob
+store in Docker on a free loopback port. It ignores live Azure settings and
+removes the container on exit.
+
+`make perf` uses a local store by default. To run on live Azure, set
+`SKYLITE_PERF_PREFIX` to a dedicated prefix, `SKYLITE_PERF_CONTAINER`
 to an existing container, `SKYLITE_TEST_AZURE_ACCOUNT_URL` to
 `https://<account>.blob.core.windows.net/`, and a service principal with
 Storage Blob Data Contributor on the container in `AZURE_TENANT_ID`,
-`AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`. The test leaves its objects
-under that prefix; delete them afterwards. Without `SKYLITE_PERF=1` the test
-skips, so `make test` and CI never run it.
+`AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`. Each run leaves its objects
+under a random child prefix. Delete the run's objects afterwards.
+Without `SKYLITE_PERF=1` the test skips, so `make test` and CI never run it.
 
 Pure-Go builds are a project requirement: skylite must not depend on cgo, and
 `CGO_ENABLED=0 go build ./...` must pass.

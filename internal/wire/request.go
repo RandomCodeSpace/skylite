@@ -351,7 +351,8 @@ func (p *parser) field(f int, name []byte) error {
 		})
 	default:
 		if p.bad == nil {
-			p.fail("unknown field %q", name)
+			// A name can span the body. Format only what could reach a message.
+			p.fail("unknown field %q", name[:min(len(name), maxErrorMessageBytes)])
 		}
 		return p.d.SkipValue()
 	}
@@ -601,7 +602,7 @@ func (r *Request) Bind(a Args, names []string, set func(index int, v any) error)
 				continue
 			}
 			if _, dup := index[n[1:]]; dup {
-				return NewError(CodeInvalidRequest, "parameters "+n+" and another differ only in their prefix; bind them with params")
+				return NewError(CodeInvalidRequest, fmt.Sprintf("parameters %.*s and another differ only in their prefix; bind them with params", maxErrorMessageBytes, n))
 			}
 			index[n[1:]] = i + 1
 		}
@@ -637,7 +638,7 @@ func (r *Request) bindValues(a Args, n int, index map[string]int, set func(int, 
 			}
 			var ok bool
 			if at, ok = index[string(key)]; !ok {
-				return NewError(CodeInvalidRequest, fmt.Sprintf("no parameter is named %q", key))
+				return NewError(CodeInvalidRequest, fmt.Sprintf("no parameter is named %q", key[:min(len(key), maxErrorMessageBytes)]))
 			}
 		} else if at > n {
 			return NewError(CodeInvalidRequest, fmt.Sprintf("the statement has %d parameters and params has more values", n))

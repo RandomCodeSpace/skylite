@@ -457,7 +457,7 @@ func TestStandbyTakesOverAfterExpiry(t *testing.T) {
 func TestStepDownWhenDeposed(t *testing.T) {
 	st, keys := newDatabase(t, t.TempDir())
 	const ttl = time.Second
-	a, _ := start(t, office.Config{Store: st, Keys: keys, Holder: holder(t, "a"), TTL: ttl, Renew: 50 * time.Millisecond})
+	a, stop := start(t, office.Config{Store: st, Keys: keys, Holder: holder(t, "a"), TTL: ttl, Renew: 50 * time.Millisecond})
 	s := waitFor(t, a, 5*time.Second, "leading", leading)
 	e := epoch(t, st, keys)
 	if s.Office.Epoch != e || s.Office.DB == (format.DatabaseID{}) {
@@ -489,6 +489,11 @@ func TestStepDownWhenDeposed(t *testing.T) {
 	}
 	if !errors.Is(down.Reason, office.ErrDeposed) {
 		t.Fatalf("reason %v, want %v", down.Reason, office.ErrDeposed)
+	}
+	// stepDown reports the loss of office before it closes the leader.
+	// Join the loop before checking that the close finished.
+	if err := stop(); err != nil {
+		t.Fatal(err)
 	}
 	if !errors.Is(s.Leader.Err(), engine.ErrStopped) {
 		t.Fatalf("old leader not closed: %v", s.Leader.Err())

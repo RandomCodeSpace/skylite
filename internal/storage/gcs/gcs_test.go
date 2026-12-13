@@ -1618,17 +1618,22 @@ func TestSmallWriteMemory(t *testing.T) {
 		closeBody(r)
 		return jsonResponse(r, 200, `{"name":"k","generation":"7","size":"11"}`), nil
 	}))
-	const n = 10
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range n {
-		if _, err := s.Create(bg, "k", strings.NewReader("hello world")); err != nil {
-			t.Fatal(err)
+	for _, body := range []func() io.Reader{
+		func() io.Reader { return strings.NewReader("hello world") },
+		func() io.Reader { return io.NewSectionReader(strings.NewReader("hello world"), 0, 11) },
+	} {
+		const n = 10
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range n {
+			if _, err := s.Create(bg, "k", body()); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	runtime.ReadMemStats(&after)
-	if per := (after.TotalAlloc - before.TotalAlloc) / n; per > ChunkSize/4 {
-		t.Fatalf("an 11-byte Create allocates %d bytes", per)
+		runtime.ReadMemStats(&after)
+		if per := (after.TotalAlloc - before.TotalAlloc) / n; per > ChunkSize/4 {
+			t.Fatalf("%T: an 11-byte Create allocates %d bytes", body(), per)
+		}
 	}
 }
 

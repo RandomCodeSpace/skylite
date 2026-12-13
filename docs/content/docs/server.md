@@ -85,7 +85,7 @@ A `query` runs on a pooled SQLite connection of the leader or on a SQLite connec
 2. SQLite's read-only test is true for it (`409` `needs_channel`). Nothing is executed: a write is never stepped, so no commit reaches the log.
 3. It is not transaction control by its first keyword, `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` or `RELEASE`, after white space, comments, semicolons and `EXPLAIN` (`400` `invalid_request`). The policy itself allows `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` inside a transaction, and the query runs inside the server's own.
 
-From there the statement has started executing, and the answer is `200` whatever follows: every parameter is bound exactly once (`invalid_request` otherwise), the rows stream as they are produced, and an error ends the body as its terminal frame. `txn` in `done` is the transaction number of the snapshot the rows were read from. The server then rolls the read transaction back.
+From there the statement has started executing, and the answer is `200` whatever follows: every parameter is bound exactly once (`invalid_request` otherwise), the rows stream as they are produced, and an error ends the body as its terminal frame. The `Skylite-Snapshot-Txn` response header gives the transaction number of the pinned snapshot before any rows arrive. It matches `txn` in `done`. The header alone does not establish that the query succeeded. The server rolls the read transaction back when the query ends.
 
 | Limit | Value |
 |---|---|
@@ -266,7 +266,7 @@ While the leader is in maintenance, a query or describe gets `503` `maintenance`
 
 ### Readiness
 
-With `probe_listen` set, the server answers `GET /readyz` on that address, in plain HTTP and without authentication: `200` while it leads at least one configured database or has a fresh follower for one. A led database at a tail bound it cannot compact past vetoes readiness across the pod. The probe answers `503` when neither a leader nor a fresh follower is available, during a tail-bound veto, and from the start of shutdown. A server whose databases do not exist yet is not ready, so a Service that sends traffic only to ready pods never delivers the first `PUT`. Send it through a second Kubernetes Service over the same pods with `publishNotReadyAddresses: true`, or through `kubectl port-forward` to one pod.
+With `probe_listen` set, the server answers `GET /readyz` on that address, in plain HTTP and without authentication: `200` while it leads at least one configured database or has a fresh follower for one. The probe checks the engine directly. It vetoes readiness across the pod as soon as a leader reports a permanent failure at the tail bound, even before the next client request. The probe answers `503` when neither a leader nor a fresh follower is available, during a tail-bound veto, and from the start of shutdown. A server whose databases do not exist yet is not ready, so a Service that sends traffic only to ready pods never delivers the first `PUT`. Send it through a second Kubernetes Service over the same pods with `publishNotReadyAddresses: true`, or through `kubectl port-forward` to one pod.
 
 Known limits of readiness in this version:
 
@@ -355,7 +355,7 @@ The configuration is one JSON file. Unknown fields are refused, and the server d
 | `peer.cert_file`, `peer.key_file` | PEM certificate and key this pod presents as peer server and client, read once at start |
 | `peer.ca_file` | PEM certificates of the CA that issues peer certificates, and nothing else |
 | `peer.server_name` | The DNS name every peer certificate carries, checked on the pod a request is forwarded to |
-| `probe_listen` | TCP address of the [readiness probe](#readiness). Optional |
+| `probe_listen` | Private TCP address of the [readiness probe](#readiness) and [metrics](/docs/operations/#metrics). Optional |
 | `memory_budget` | The [memory budget](#connections-for-queries) in bytes, from 384 MiB to 64 GiB, in place of three quarters of the memory limit. Optional |
 
 An `endpoint` must be an `http` or `https` URL with a host and no user information, query string or fragment, so that it carries no credential; the server does not start with one that breaks this, and the error does not repeat the value.
@@ -415,7 +415,6 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 - Keepalive frames during a long query or a write's lock wait, and the compiled-statement cache: every query and write compiles its statement.
 - The commit point, where the commit's object is created in storage, is not visible to the server, so a close or a cancel cannot tell a write or commit before it from one in its upload; it interrupts the connection, and the engine reports what happened.
 - Maintenance starts only from a commit or a write of the writer that holds the write lock, so it never meets another channel's idle open transaction in this version; the server's handling of the engine ending an idle transaction is tested by closing its engine connection, not by maintenance.
-- A tail bound the leader cannot compact past is noticed when a request meets it, so a server that takes office there reports itself ready until its first query.
 - The header block deadline on HTTP/2 streams: there, only the idle timeout bounds a header block that never ends. The 431 answer is tested on HTTP/1.1 only.
 - Reloading a rotated TLS certificate without a restart.
 - Running on a Kubernetes cluster, or behind a real mesh or ingress, has not been tested.

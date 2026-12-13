@@ -1328,8 +1328,15 @@ func (s *Server) txnContext(ctx context.Context, ch *channel, began, deadline ti
 // returns the recorded failure if it is not granted.
 func (s *Server) lock(ctx context.Context, t *table, who string, limit time.Duration) *wire.Error {
 	lctx, lcancel := context.WithTimeout(ctx, time.Duration(s.limits.LockWaitMS)*time.Millisecond)
+	var start time.Time
+	if s.metrics != nil {
+		start = time.Now()
+	}
 	err := s.acquire(lctx, t, who)
 	lcancel()
+	if s.metrics != nil {
+		s.metrics.lockWait.Observe(time.Since(start).Seconds())
+	}
 	switch {
 	case err == nil:
 		return nil
@@ -1609,7 +1616,7 @@ func startRead(c *pconn, ictx context.Context) (uint64, error) {
 	if c.rc != nil {
 		return c.rc.Txn(), nil
 	}
-	snap, err := c.leader.Snapshot(ictx, func() error {
+	snap, err := c.snapshot(ictx, func() error {
 		return c.pc.Privileged(func(db *sqlite3.Conn) error { return db.Exec("PRAGMA main.schema_version") })
 	})
 	return snap, broken(err)

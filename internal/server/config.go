@@ -46,8 +46,9 @@ type Config struct {
 	// itself, one hop, to the pod that can (ADR 0005 decision 7).
 	Peer *Peer `json:"peer"`
 	// ProbeListen, if set, is a TCP address for a plain HTTP listener that
-	// answers GET /readyz: 200 while this server can serve at least one
-	// database and no leader is blocked at its tail bound, 503 otherwise.
+	// answers GET /metrics and GET /readyz without authentication. Keep
+	// it private. Readiness requires at least one served database and no
+	// leader permanently blocked at its tail bound.
 	ProbeListen string `json:"probe_listen"`
 	// MemoryBudget, if set, is the memory budget of ADR 0005 decision 9 in
 	// bytes, from 384 MiB to 64 GiB. When it is 0, New takes three

@@ -192,10 +192,8 @@ func TestApplyFailsWhenTheDatabaseExceedsMaxPageCount(t *testing.T) {
 	}
 }
 
-// On a connection that has not read its schema, Apply's first statement, the
-// function list, loads it, and a client wrote it: a schema larger than the
-// connection's memory is a memory refusal, not a panic, and the load ends with
-// ctx.
+// Apply loads an unread schema before setting limits. The load must honor
+// ctx and return a memory refusal if the connection cannot hold the schema.
 func TestApplyContainsTheSchemaLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
 	raw, err := sqlite3.Open(path)
@@ -232,8 +230,8 @@ func TestApplyContainsTheSchemaLoad(t *testing.T) {
 	defer func() { _ = raw.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := p.Apply(ctx, raw); !errors.Is(err, sqlite3.INTERRUPT) || !strings.Contains(err.Error(), "function list") {
-		t.Fatalf("Apply with an ended context: got %v, want an interrupt of the function list", err)
+	if _, err := p.Apply(ctx, raw); !errors.Is(err, sqlite3.INTERRUPT) || !strings.Contains(err.Error(), "sqlpolicy: schema") {
+		t.Fatalf("Apply with an ended context: got %v, want an interrupt of the schema load", err)
 	}
 }
 
@@ -1590,6 +1588,109 @@ func TestTrimMatchesSQLite(t *testing.T) {
 	// ORMs run their DDL inside a transaction, which the server opened.
 	db.server(t, "BEGIN IMMEDIATE")
 	wantRefused(t, db.run("ALTER TABLE r ADD CHECK (length(ltrim(a, b)) >= 0)"), ReasonStatement)
+}
+
+func TestRefusedFuncsMatchesPragmaVtab(t *testing.T) {
+	raw, err := sqlite3.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+
+	// Register custom innocuous functions before Apply, including multiple
+	// arities for one name, to confirm PRAGMA function_list matches
+	// SELECT DISTINCT name, narg FROM pragma_function_list and Apply replaces
+	// every arity.
+	noop := func(ctx sqlite3.Context, _ ...sqlite3.Value) { ctx.ResultInt(1) }
+	for _, f := range []fnSig{
+		{name: "custom_pre_apply", narg: 1},
+		{name: "custom_pre_apply", narg: 2},
+		{name: "custom_vararg", narg: -1},
+	} {
+		if err := raw.CreateFunction(f.name, f.narg, sqlite3.DETERMINISTIC|sqlite3.INNOCUOUS, noop); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := refusedFuncs(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 0
+	if err := rows(raw, "SELECT DISTINCT name, narg FROM pragma_function_list", func(s *sqlite3.Stmt) {
+		if name := s.ColumnText(0); !allowedFunctions[name] && !alterFunctions[name] {
+			want++
+			f := fnSig{name, s.ColumnInt(1)}
+			if !slices.Contains(got, f) {
+				t.Errorf("missing function %v", f)
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != want {
+		t.Fatalf("got %d signatures, want %d", len(got), want)
+	}
+
+	db := &testDB{raw: raw, conn: apply(t, raw, Limits{})}
+	db.mustRun(t, "CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 2); CREATE TEMP TABLE e(a, b); INSERT INTO e VALUES (1, 2)")
+	for _, tc := range []struct{ name, args string }{
+		{"custom_pre_apply", "a"},
+		{"custom_pre_apply", "a, b"},
+		{"custom_vararg", "a"},
+	} {
+		wantRefused(t, db.run(fmt.Sprintf("SELECT %s(%s) FROM t", tc.name, tc.args)), ReasonFunction)
+		for _, form := range []string{"ALTER TABLE t ADD COLUMN z CHECK (%s(%s) IS NULL)", "ALTER TABLE t ADD COLUMN z AS (%s(%s))"} {
+			sql := fmt.Sprintf(form, tc.name, tc.args)
+			if err := db.run(sql); err == nil || !strings.Contains(err.Error(), "unsafe use of "+tc.name+"()") {
+				t.Errorf("%s: got %v, want unsafe use of %s()", sql, err, tc.name)
+			}
+		}
+		wantRefused(t, db.run(fmt.Sprintf("ALTER TABLE e ADD COLUMN z CHECK (%s(%s) IS NULL)", tc.name, tc.args)), ReasonFunction)
+	}
+}
+
+func TestApplyReadOnlyAndMinimalLimits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ro.db")
+	raw, err := sqlite3.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An empty name is legal. Loading the schema must not resolve that view.
+	if err := raw.Exec(`CREATE TABLE t(a); INSERT INTO t VALUES (42); CREATE VIEW "" AS SELECT * FROM missing`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Immutable read-only connection (as used by follower reads): Apply loads
+	// the schema without taking a write lock and enforces the policy.
+	ro, err := sqlite3.Open("file:" + path + "?mode=ro&immutable=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ro.Close() }()
+	pc := apply(t, ro, Limits{})
+	var got int
+	if err := pc.Run(context.Background(), "SELECT a FROM t", func(s *sqlite3.Stmt) error {
+		if s.Step() {
+			got = s.ColumnInt(0)
+		}
+		return s.Err()
+	}); err != nil || got != 42 {
+		t.Fatalf("read-only query: got %d, %v", got, err)
+	}
+	wantRefused(t, pc.Run(context.Background(), "SELECT sqlite_source_id()", nil), ReasonFunction)
+
+	// Minimal MaxSQLLength and MaxVDBEOps still succeed because function
+	// discovery and schema loading happen before limits are applied.
+	mem, err := sqlite3.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mem.Close() }()
+	_ = apply(t, mem, Limits{MaxSQLLength: 26, MaxVDBEOps: 60})
 }
 
 func bind(s *sqlite3.Stmt, i int, a any) error {

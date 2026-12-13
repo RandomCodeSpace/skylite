@@ -163,10 +163,9 @@
 // List uses List Blobs with the prefix and follows NextMarker until it has
 // limit entries or the listing ends, since the service may return fewer
 // entries than requested. List Blobs has no start-after parameter for a flat
-// namespace, so the backend skips the entries up to startAfter itself:
-// shortcut: a List with startAfter reads every key under the prefix up to
-// startAfter, up to 5,000 per request; if that becomes a hot path, use the
-// service's startFrom parameter once it is verified for flat namespaces.
+// namespace, so a List with startAfter skips earlier entries itself, up to
+// 5,000 per request. ListPages keeps one SDK pager for an entire scan,
+// including short pages with a continuation marker.
 //
 // # Errors
 //
@@ -195,6 +194,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"net"
 	"net/http"
@@ -399,51 +399,68 @@ func (s *Store) head(ctx context.Context, key string) (storage.Info, error) {
 
 // List implements storage.Store.
 func (s *Store) List(ctx context.Context, prefix, startAfter string, limit int) ([]storage.Entry, error) {
-	entries, err := s.list(ctx, prefix, startAfter, limit)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, &storage.Error{Op: "list", Err: err}
 	}
-	return entries, nil
-}
-
-func (s *Store) list(ctx context.Context, prefix, startAfter string, limit int) ([]storage.Entry, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	if limit < 1 || limit > storage.MaxListLimit {
-		return nil, storage.ErrInvalidArgument
+		return nil, &storage.Error{Op: "list", Err: storage.ErrInvalidArgument}
 	}
-	opts := &container.ListBlobsFlatOptions{MaxResults: to.Ptr(int32(limit))} //nolint:gosec // limit is at most MaxListLimit
+	size := limit
 	if startAfter >= prefix {
-		opts.MaxResults = to.Ptr(int32(listPage)) // entries up to startAfter are read and skipped
-	}
-	if prefix != "" {
-		opts.Prefix = &prefix
+		size = listPage // entries up to startAfter are read and skipped
 	}
 	out := []storage.Entry{}
-	last := startAfter
-	pager := s.c.NewListBlobsFlatPager(opts)
-	for len(out) < limit && pager.More() {
-		page, err := pager.NextPage(ctx)
+	for page, err := range s.listPages(ctx, prefix, startAfter, size) {
 		if err != nil {
-			return nil, readError(ctx, err)
+			return nil, err
 		}
-		for _, item := range page.Segment.BlobItems {
-			if item.Name == nil || item.Properties == nil || item.Properties.ContentLength == nil {
-				return nil, errors.New("azure: List Blobs entry without a name or Content-Length")
-			}
-			name := *item.Name
-			if name <= last {
-				continue
-			}
-			out = append(out, storage.Entry{Key: name, Size: *item.Properties.ContentLength})
-			last = name
-			if len(out) == limit {
-				break
-			}
+		out = append(out, page[:min(len(page), limit-len(out))]...)
+		if len(out) == limit {
+			break
 		}
 	}
 	return out, nil
+}
+
+// ListPages serves [storage.ListPages] without re-reading earlier pages.
+func (s *Store) ListPages(ctx context.Context, prefix string) iter.Seq2[[]storage.Entry, error] {
+	return s.listPages(ctx, prefix, "", storage.MaxListLimit)
+}
+
+func (s *Store) listPages(ctx context.Context, prefix, after string, size int) iter.Seq2[[]storage.Entry, error] {
+	return func(yield func([]storage.Entry, error) bool) {
+		opts := &container.ListBlobsFlatOptions{MaxResults: to.Ptr(int32(size))} //nolint:gosec // at most listPage
+		if prefix != "" {
+			opts.Prefix = &prefix
+		}
+		last := after
+		pager := s.c.NewListBlobsFlatPager(opts)
+		for pager.More() {
+			page, err := pager.NextPage(ctx)
+			if err != nil {
+				yield(nil, &storage.Error{Op: "list", Err: readError(ctx, err)})
+				return
+			}
+			if page.Segment == nil {
+				yield(nil, &storage.Error{Op: "list", Err: errors.New("azure: List Blobs response without Blobs")})
+				return
+			}
+			var entries []storage.Entry
+			for _, item := range page.Segment.BlobItems {
+				if item == nil || item.Name == nil || item.Properties == nil || item.Properties.ContentLength == nil {
+					yield(nil, &storage.Error{Op: "list", Err: errors.New("azure: List Blobs entry without a name or Content-Length")})
+					return
+				}
+				if name := *item.Name; name > last {
+					entries = append(entries, storage.Entry{Key: name, Size: *item.Properties.ContentLength})
+					last = name
+				}
+			}
+			if len(entries) > 0 && !yield(entries, nil) {
+				return
+			}
+		}
+	}
 }
 
 // Delete implements storage.Store.

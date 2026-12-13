@@ -118,6 +118,7 @@ type Connector struct {
 	timeoutMS int64
 	own       bool          // client is the driver's own, not Config.HTTPClient
 	watermark atomic.Int64  // the highest txn seen
+	writes    chan struct{} // concurrent autocommit requests
 	abandons  chan struct{} // abandonLater's slots
 	closing   sync.Mutex    // serialises Close's wait for every slot
 }
@@ -176,6 +177,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 	}
 	client.CheckRedirect = refuseRedirect
 	return &Connector{
+		writes:    make(chan struct{}, autocommitLimit),
 		abandons:  make(chan struct{}, abandonLimit),
 		base:      strings.TrimRight(u.Scheme+"://"+u.Host+u.EscapedPath(), "/"),
 		db:        cfg.Database,

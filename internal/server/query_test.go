@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -775,12 +777,18 @@ func TestReadersBeyondQuotaWait(t *testing.T) {
 		e.s.pool = newPool(4) // one per principal
 		e.s.pool.maxWait = 10 * time.Second
 	})
+	for _, n := range []int{1, 2, 3, 4, 7, 8, 15, 16, 31, 32} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) { e.checkWaitingReaders(t, n) })
+	}
+}
+
+func (e *env) checkWaitingReaders(t *testing.T, n int) {
 	free := e.occupy(t, "reader", 1)
 	var got []<-chan answer
-	for range 8 {
+	for range n {
 		got = append(got, e.postAsync(t, "query", "reader", q("SELECT 1")))
 	}
-	e.waiting(t, 8)
+	e.waiting(t, n)
 	free()
 	for i, c := range got {
 		if a := <-c; a.status != 200 || a.done() == nil {
@@ -1485,6 +1493,53 @@ func TestShutdownLeavesOffice(t *testing.T) {
 	if l, err := format.DecodeLease(b); err != nil || l.Renewed != 0 {
 		t.Errorf("lease %+v, %v, want released", l, err)
 	}
+}
+
+// A driver can stop after the first row. The snapshot must reach it in
+// the headers, including on a follower and through the forwarding hop.
+func TestQuerySnapshotHeader(t *testing.T) {
+	p := peerConfig(t)
+	leader, _ := newPeerLeader(t, p)
+	leader.exec(t, "CREATE TABLE t(x); INSERT INTO t VALUES(1)")
+	forwarder := newPod(t, leader, p, nil, false, nil)
+	replica := newReplicaEnv(t, leader, true, &replicaStore{})
+	waitReplica(t, replica.s.ready, 2*time.Second, "replica did not become ready")
+	for name, e := range map[string]*env{"leader": leader, "forwarder": forwarder, "replica": replica} {
+		url := "http://" + e.addr + "/v1/databases/d/query"
+		a, h, err := call(h1Client(), http.MethodPost, url, e.sig.token(t, "reader"), q("SELECT x FROM t"), "Skylite-Snapshot-Txn", "9999")
+		if err != nil || a.done() == nil || len(a.rows()) != 1 {
+			t.Fatalf("%s: %d %v %v", name, a.status, a.frames, err)
+		}
+		if got, want := h.Values("Skylite-Snapshot-Txn"), fmt.Sprint(a.done()["txn"]); len(got) != 1 || got[0] != want {
+			t.Errorf("%s: snapshot header %v, want [%s]", name, got, want)
+		}
+	}
+}
+
+// An unacknowledged upload leaves the previous snapshot available. A
+// request requiring the next transaction still cannot see an older one.
+func TestQueryDuringUpload(t *testing.T) {
+	l := newLockEnv(t, nil)
+	e := l.e
+	head := e.leader(t).Head()
+	release := sync.OnceFunc(l.hold(t))
+	defer release()
+	read := func(minTxn uint64) answer {
+		return e.post(t, "query", "reader", fmt.Sprintf(`{"sql":"SELECT count(*) FROM t","min_txn":%d,"timeout_ms":500}`, minTxn))
+	}
+	check := func(txn uint64, row string) {
+		t.Helper()
+		a := read(txn)
+		if !slices.Equal(a.rows(), []string{row}) || num(a.done(), "txn") != int64(txn) { //nolint:gosec // a test's few commits
+			t.Fatalf("read at %d: %v, want %s from exactly that snapshot", txn, a.frames, row)
+		}
+	}
+	check(head, "[0]")
+	if a := read(head + 1); a.code() != "behind" || len(a.rows()) != 0 {
+		t.Fatalf("read above the available head: %v", a.frames)
+	}
+	release()
+	check(head+1, "[1]")
 }
 
 // TestTxnIsTheSnapshotRead: with commits landing concurrently, txn is the

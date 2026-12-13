@@ -110,7 +110,7 @@ type Config struct {
 	// SQLITE_FULL, which can make SQLite roll back the whole transaction;
 	// the budget is shared, so another connection's sort can cause that.
 	TempBudget int64
-	// Cache holds pages read from storage; it may be shared.
+	// Cache holds verified storage pages; it may be shared.
 	Cache *Cache
 	// Seen is what this node read of the manifest before it took office,
 	// oldest first. Retirement measures the grace period of a manifest
@@ -178,13 +178,14 @@ type Leader struct {
 	cond        *sync.Cond // signalled when uploading or stopped changes
 	stopped     error
 	head        uint64 // the leader's last commit
+	published   uint64 // last commit SQLite has reported complete
 	headSize    uint32 // database size in pages at head
 	manifestTxn uint64 // the manifest's transaction number, for the tail bound
 	tailPages   int    // page entries in the log above the manifest
 	pending     []*commit
 	wal         walState
-	uploading   bool // a commit is between its first create and its local completion; one at a time
-	snapshots   int  // Snapshot calls whose start runs; no create begins meanwhile
+	uploading   *Conn // owns the commit slot from build through SQLite completion
+	snapshots   int   // Snapshot calls whose start runs; no create begins meanwhile
 	// ids and bumps index the headers of the log above the manifest, which
 	// this version keeps whole (record 0005, requirement 11): each commit
 	// identifier's transaction, and the epoch bumps in order.
@@ -264,7 +265,7 @@ func Lead(ctx context.Context, st storage.Store, keys format.Keys, dir string, o
 		psow: true,
 		base: office.Head, tmpl: tmpl,
 		overlay: map[uint32]bool{}, size: int64(tmpl.Size()) * int64(tmpl.PageSize()), baseLimit: tmpl.Size(),
-		head: office.Head, headSize: tmpl.Size(), manifestTxn: m.Txn, tailPages: entryCount(tmpl.commits),
+		head: office.Head, published: office.Head, headSize: tmpl.Size(), manifestTxn: m.Txn, tailPages: entryCount(tmpl.commits),
 		wal:        walState{start: -1},
 		conns:      map[int64]*Conn{},
 		ids:        map[string]uint64{},
@@ -377,6 +378,37 @@ func (l *Leader) Head() uint64 {
 	return l.head
 }
 
+// OptimisticSnapshot runs start as in Snapshot, allowing a read of the
+// previous state while a commit uploads. SQLite publishes a new WAL index
+// only after Sync returns (after head advances), and before CommitPhaseTwo
+// advances published. Thus published before start <= the pinned transaction
+// <= head afterwards. On a mismatch, reset discards that unread snapshot
+// and restores the deferred BEGIN. Retry once through the serial gate.
+func (l *Leader) OptimisticSnapshot(ctx context.Context, start, reset func() error) (uint64, error) {
+	l.cmu.Lock()
+	before, stopped := l.published, l.stopped
+	l.cmu.Unlock()
+	if err := cmp.Or(stopped, ctx.Err()); err != nil {
+		return 0, err
+	}
+	if err := start(); err != nil {
+		return 0, err
+	}
+	l.cmu.Lock()
+	after, stopped := l.head, l.stopped
+	l.cmu.Unlock()
+	if err := cmp.Or(stopped, ctx.Err()); err != nil {
+		return 0, err
+	}
+	if before == after {
+		return before, nil
+	}
+	if err := reset(); err != nil {
+		return 0, err
+	}
+	return l.Snapshot(ctx, start)
+}
+
 // Snapshot runs start, which must begin a read transaction on one of the
 // leader's connections, and returns the transaction number of the snapshot
 // that read holds (record 0005, requirement 12). The number is exact:
@@ -401,7 +433,7 @@ func (l *Leader) Snapshot(ctx context.Context, start func() error) (uint64, erro
 		l.cond.Broadcast()
 	})()
 	l.cmu.Lock()
-	for l.uploading && l.stopped == nil && ctx.Err() == nil {
+	for l.uploading != nil && l.stopped == nil && ctx.Err() == nil {
 		l.cond.Wait()
 	}
 	if err := cmp.Or(l.stopped, ctx.Err()); err != nil {
@@ -899,7 +931,7 @@ func (c *Conn) finish(p any, ferr error) (uint64, error) {
 		_ = l.stopLocked(cause)
 		outcome = errors.Join(outcome, fmt.Errorf("%w: %w", ErrStopped, cause))
 		c.inCommit, c.uploaded = false, 0
-		l.uploading = false
+		l.uploading = nil
 		l.cond.Broadcast()
 	}
 	l.cmu.Unlock()
@@ -1095,7 +1127,7 @@ func (l *Leader) maintain() {
 	defer l.wg.Done()
 	// Step 3: a commit already in its upload completes or fails.
 	l.cmu.Lock()
-	for l.uploading && l.stopped == nil {
+	for l.uploading != nil && l.stopped == nil {
 		l.cond.Wait()
 	}
 	var conns []*Conn

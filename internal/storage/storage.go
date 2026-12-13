@@ -326,6 +326,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"strings"
 	"time"
 )
@@ -424,6 +425,31 @@ type Store interface {
 	List(ctx context.Context, prefix, startAfter string, limit int) ([]Entry, error)
 	// Delete removes the object at key. Deleting a missing key succeeds.
 	Delete(ctx context.Context, key string) error
+}
+
+// ListPages scans a prefix once, in key order. Backends with an opaque
+// continuation token can carry it across requests within this scan. A page
+// may be short. There is no snapshot across pages.
+func ListPages(ctx context.Context, st Store, prefix string) iter.Seq2[[]Entry, error] {
+	if s, ok := st.(interface {
+		ListPages(context.Context, string) iter.Seq2[[]Entry, error]
+	}); ok {
+		return s.ListPages(ctx, prefix)
+	}
+	return func(yield func([]Entry, error) bool) {
+		var after string
+		for {
+			page, err := st.List(ctx, prefix, after, MaxListLimit)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if len(page) == 0 || !yield(page, nil) || len(page) < MaxListLimit {
+				return
+			}
+			after = page[len(page)-1].Key
+		}
+	}
 }
 
 // ValidateKey returns an error wrapping [ErrInvalidKey] if key breaks the key

@@ -27,7 +27,7 @@ stateful database tier, and that accept:
   answer reads and take over when it stops.
 - **SQLite's SQL dialect.**
 
-## Status: beta (v0.0.3)
+## Status: beta (v0.0.8)
 
 Tested on every pull request: the server (reads, writes, transactions,
 read-only transactions, batches, resolve, leader election and failover,
@@ -56,7 +56,7 @@ server's release version. See the
 Download a release for Linux or macOS, verify it and run it:
 
 ```sh
-VERSION=0.0.3
+VERSION=0.0.8
 gh release download "v$VERSION" -R RandomCodeSpace/skylite \
   -p "skylite_${VERSION}_linux_amd64.tar.gz" -p 'SHA256SUMS*'
 sha256sum --ignore-missing -c SHA256SUMS
@@ -64,10 +64,10 @@ tar -xzf "skylite_${VERSION}_linux_amd64.tar.gz"
 ./skylite version
 ```
 
-Or install with Go 1.26 or later:
+Or install with Go 1.26.12 or later:
 
 ```sh
-go install github.com/RandomCodeSpace/skylite/cmd/skylite@v0.0.3
+go install github.com/RandomCodeSpace/skylite/cmd/skylite@v0.0.8
 ```
 
 The [quick start](https://randomcodespace.github.io/skylite/docs/getting-started/)

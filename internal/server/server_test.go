@@ -558,3 +558,88 @@ func TestNewRefusesABadCertificate(t *testing.T) {
 		t.Fatalf("New with a missing certificate: %v", err)
 	}
 }
+
+// A terminal error can follow HTTP 200. Measure the protocol outcome once
+// where it was decided, without publishing any request data or process info.
+func TestPrivateMetrics(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := newLockEnv(t, func(e *env) { e.s.probeLn = ln })
+	e := l.e
+	client := h1Client()
+	client.Timeout = 5 * time.Second
+	defer client.CloseIdleConnections()
+	get := func(addr, path string, status int) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != status {
+			t.Fatalf("%s: HTTP %d, %v", path, resp.StatusCode, err)
+		}
+		return string(body)
+	}
+	if a := e.post(t, "query", "reader", q("SELECT 'private_value'")); a.done() == nil {
+		t.Fatal(a.last())
+	}
+	if a := e.post(t, "query", "reader", q("SELECT ?")); a.status != 200 || a.code() != "invalid_request" {
+		t.Fatalf("want a terminal error after 200: %d %v", a.status, a.last())
+	}
+	addr := ln.Addr().String()
+	get(addr, "/readyz", 200)
+	body := get(addr, "/metrics", 200)
+	for _, line := range []string{
+		`skylite_responses_total{code="done",operation="query"} 1`,
+		`skylite_responses_total{code="invalid_request",operation="query"} 1`,
+		`skylite_response_duration_seconds_count{operation="query"} 2`,
+		`skylite_responses_total{code="done",operation="execute"} 1`,
+		"skylite_write_lock_wait_seconds_count 1",
+		"skylite_write_lock_waiters 0", "skylite_connection_waiters 0",
+	} {
+		if !strings.Contains(body, line+"\n") {
+			t.Errorf("missing metric %s", line)
+		}
+	}
+	for _, s := range []string{l.holder, "private_", "reader", "request_id", "process_cpu", "go_goroutines"} {
+		if strings.Contains(body, s) {
+			t.Error("probe exposed request or process data")
+		}
+	}
+	if strings.Contains(get(e.addr, "/metrics", 400), "skylite_responses_total") {
+		t.Error("metrics on the client listener")
+	}
+
+	// Sample the queues while a commit and all of the reader's connections
+	// are held. A scrape must not wait for either resource to be released.
+	free := sync.OnceFunc(e.occupy(t, "reader", e.s.pool.perPrincipal))
+	defer free()
+	release := sync.OnceFunc(l.hold(t))
+	defer release()
+	read := e.postAsync(t, "query", "reader", q("SELECT 1"))
+	write := e.postAsync(t, "channel", "writer", ex(l.toks["writer"][0], 1, "INSERT INTO t VALUES(1)"))
+	e.waiting(t, 1)
+	l.waiting(t, 1)
+	body = get(addr, "/metrics", 200)
+	for _, line := range []string{"skylite_write_lock_waiters 1", "skylite_connection_waiters 1"} {
+		if !strings.Contains(body, line+"\n") {
+			t.Errorf("missing metric %s", line)
+		}
+	}
+	release()
+	free()
+	if a := <-read; a.done() == nil {
+		t.Error(a.last())
+	}
+	if a := <-write; a.done() == nil {
+		t.Error(a.last())
+	}
+}

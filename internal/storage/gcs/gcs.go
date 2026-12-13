@@ -28,8 +28,8 @@
 // through a resumable upload session: every chunk but the last is sent while
 // the body is read, and the object exists only once the last request of the
 // session, sent after the body has ended, completes. Memory per write is bounded
-// by one chunk plus a copy buffer: [ChunkSize] + 256 KiB. A body with a Len
-// method (bytes.Reader, strings.Reader, bytes.Buffer) shorter than a chunk
+// by one chunk plus a copy buffer: [ChunkSize] + 256 KiB. A body shorter
+// than a chunk with a known length (a Len method or an io.SectionReader)
 // gets a chunk of its length plus one, which the client rounds up to a
 // multiple of 256 KiB. There is no size limit beyond the service's own
 // (5 TiB per object).
@@ -284,11 +284,19 @@ func (s *Store) write(ctx context.Context, op, key string, cond gcs.Conditions, 
 	w := s.bucket.Object(key).If(cond).Retryer(gcs.WithErrorFunc(func(err error) bool {
 		return !p.data.Load() && gcs.ShouldRetry(err)
 	})).NewWriter(wctx)
+	// The client allocates a whole chunk per upload. One byte more than
+	// the body keeps a small write in one request. Section size is an
+	// upper bound even when the section has been partially read.
+	size := int64(ChunkSize)
+	switch r := body.(type) {
+	case interface{ Len() int }:
+		size = int64(r.Len())
+	case *io.SectionReader:
+		size = r.Size()
+	}
 	w.ChunkSize = ChunkSize
-	if l, ok := body.(interface{ Len() int }); ok && l.Len() < ChunkSize {
-		// The client allocates a whole chunk per upload; one byte more than the
-		// body still sends it in one request. A wrong Len changes only that plan.
-		w.ChunkSize = l.Len() + 1
+	if size >= 0 && size < ChunkSize {
+		w.ChunkSize = int(size) + 1
 	}
 	w.ContentType = "application/octet-stream"
 	// stop ends the upload and waits for the Writer's goroutine. Without an

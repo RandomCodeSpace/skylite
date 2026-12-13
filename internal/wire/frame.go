@@ -10,6 +10,10 @@ import (
 	"strings"
 )
 
+// SnapshotHeader carries a stateless query's pinned transaction number
+// before the first row, so a driver can close early without losing it.
+const SnapshotHeader = "Skylite-Snapshot-Txn"
+
 // DefaultFrameBytes is the default frame size: the largest frame the server
 // encodes, except a row, or a results or params frame of one entry, that is
 // larger by itself.

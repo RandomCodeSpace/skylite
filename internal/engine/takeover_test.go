@@ -333,40 +333,62 @@ func TestTakeoverReadsNoContent(t *testing.T) {
 }
 
 func TestTakeoverLimits(t *testing.T) {
-	t.Run("epoch", func(t *testing.T) {
-		e := newEnv(t, 5)
-		m, mv := e.h.manifest()
-		m.Epoch = math.MaxUint64
-		e.h.replace(e.keys.Manifest(), mv, e.h.encodeManifest(m))
-		e.g.takeTrace()
-		if _, _, err := Takeover(bg, e.g, e.keys, e.cand("b")); !errors.Is(err, ErrExhausted) {
-			t.Fatalf("takeover at the maximum epoch: %v", err)
-		}
-		for _, c := range e.g.takeTrace() {
-			if !strings.HasPrefix(c, "get ") {
-				t.Fatalf("takeover at the maximum epoch wrote: %s", c)
+	for _, tc := range []struct {
+		name       string
+		epoch, txn uint64
+	}{
+		{"epoch", math.MaxInt64, 0},
+		{"epoch past maximum", math.MaxUint64, 0},
+		{"manifest transaction", 0, math.MaxInt64},
+		{"manifest past maximum", 0, math.MaxUint64 - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, 5)
+			m, mv := e.h.manifest()
+			m.Epoch, m.Txn = max(m.Epoch, tc.epoch), max(m.Txn, tc.txn)
+			e.h.replace(e.keys.Manifest(), mv, e.h.encodeManifest(m))
+			e.g.takeTrace()
+			o, l, err := Takeover(bg, e.g, e.keys, e.cand("b"))
+			if !errors.Is(err, ErrExhausted) || o != (Office{}) || l != nil {
+				t.Fatalf("exhausted manifest: epoch %d head %d, lease %t, error %v", o.Epoch, o.Head, l != nil, err)
 			}
-		}
-	})
-	t.Run("transaction", func(t *testing.T) {
-		st, keys := newMemStore(t)
-		g := &gated{Store: st}
-		h := newHistory(t, st, keys, 6, 512, 4)
-		m, mv := h.manifest()
-		m.Txn, m.RetiredThrough = math.MaxUint64-1, 0
-		m.DBSize, m.Groups = 1, make([]format.GroupRef, 1)
-		h.replace(keys.Manifest(), mv, h.encodeManifest(m))
-		b, _ := h.encodeCommit(math.MaxUint64, h.db, 1, 1, map[uint32][]byte{1: h.bytes(512)}, false)
-		h.create(keys.Commit(h.db, math.MaxUint64), b)
-		if _, _, err := Takeover(bg, g, keys, Candidate{Holder: "a", TTL: time.Minute, Now: newClock(0).now}); !errors.Is(err, ErrExhausted) {
-			t.Fatalf("takeover with the head at the maximum: %v", err)
-		}
-		for _, c := range g.takeTrace() {
-			if strings.HasPrefix(c, "create "+keys.CommitPrefix(h.db)) {
-				t.Fatalf("bump attempted past the maximum: %s", c)
+			if trace := e.g.takeTrace(); !slices.Equal(trace, []string{"get " + e.keys.Manifest()}) {
+				t.Fatalf("exhausted manifest: %v", trace)
 			}
-		}
-	})
+		})
+	}
+	for _, head := range []uint64{math.MaxInt64 - 1, math.MaxInt64} {
+		t.Run(fmt.Sprintf("head %d", head), func(t *testing.T) {
+			st, keys := newMemStore(t)
+			g := &gated{Store: st}
+			h := newHistory(t, st, keys, 6, 512, 4)
+			m, mv := h.manifest()
+			m.Epoch, m.Txn = math.MaxInt64-1, math.MaxInt64-2
+			m.DBSize, m.Groups = 1, make([]format.GroupRef, 1)
+			h.replace(keys.Manifest(), mv, h.encodeManifest(m))
+			// Reading the first commit widens the prefetch window at the last name.
+			for txn := m.Txn + 1; txn <= head; txn++ {
+				b, _ := h.encodeCommit(txn, h.db, m.Epoch, 1, map[uint32][]byte{1: h.bytes(512)}, false)
+				h.create(keys.Commit(h.db, txn), b)
+			}
+			o, l, err := Takeover(bg, g, keys, Candidate{Holder: "a", TTL: time.Minute, Now: newClock(0).now})
+			if head == math.MaxInt64 {
+				if !errors.Is(err, ErrExhausted) || o != (Office{}) || l != nil {
+					t.Errorf("exhausted log: epoch %d head %d, lease %t, error %v", o.Epoch, o.Head, l != nil, err)
+				}
+			} else if err != nil || l == nil || o.Head != math.MaxInt64 || o.Epoch != math.MaxInt64 {
+				t.Errorf("last bump: epoch %d head %d, lease %t, error %v", o.Epoch, o.Head, l != nil, err)
+			}
+			for _, c := range g.takeTrace() {
+				op, key, _ := strings.Cut(c, " ")
+				if strings.HasPrefix(key, keys.CommitPrefix(h.db)) {
+					if _, txn, err := keys.ParseCommit(key); err != nil || txn > math.MaxInt64 || op == "create" && head == math.MaxInt64 {
+						t.Errorf("invalid log access: %s", c)
+					}
+				}
+			}
+		})
+	}
 }
 
 // TestTakeoverRejectsBadLog: a candidate's walk rejects what a reader

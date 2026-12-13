@@ -17,7 +17,10 @@ import (
 // answers, a create fails with an unknown outcome and a read fails, each
 // within its attempts' response-header timeouts, not when its context ends.
 func TestSilentService(t *testing.T) {
-	addr := storagetest.Silent(t, 200*time.Millisecond)
+	storagetest.Silent(t, checkSilentService)
+}
+
+func checkSilentService(t *testing.T, addr string) {
 	creds := aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 		return aws.Credentials{AccessKeyID: "k", SecretAccessKey: "s"}, nil
 	})

@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/vfs"
 )
 
 // readAt begins a read on c through Snapshot, then counts t's rows in that
@@ -130,6 +132,75 @@ func TestSnapshotWhileCommitPublishes(t *testing.T) {
 	})
 }
 
+// Pausing at each publication boundary separates three events that
+// normally happen in quick succession. The subsequent write must never
+// change what the reported snapshot reads, including after a retry.
+func TestOptimisticSnapshotPublication(t *testing.T) {
+	for _, at := range []string{"object created", "head advanced", "SQLite published"} {
+		t.Run(at, func(t *testing.T) {
+			st, _, o, l, w := setup(t)
+			r := open(t, l)
+			held := newGate()
+			switch at {
+			case "object created":
+				st.setRule(commitRules(fault{after: held}))
+			case "head advanced":
+				l.afterUpload = held.wait
+			case "SQLite published":
+				held = parkPhaseTwo(l, w)
+			}
+			defer held.open()
+			wrote := make(chan error, 1)
+			go func() { _, err := exec(w, "INSERT INTO t VALUES (1)"); wrote <- err }()
+			select {
+			case <-held.reached:
+			case err := <-wrote:
+				t.Fatalf("writer missed gate: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, err := r.Run(ctx, nil, func(db *sqlite3.Conn) error {
+				if err := db.Exec("BEGIN"); err != nil {
+					return err
+				}
+				starts := 0
+				n, err := l.OptimisticSnapshot(ctx, func() error {
+					starts++
+					return db.Exec("PRAGMA main.schema_version")
+				}, func() error {
+					held.open()
+					return db.Exec("ROLLBACK; BEGIN")
+				})
+				held.open()
+				if err != nil {
+					return err
+				}
+				if err := <-wrote; err != nil {
+					return err
+				}
+				if _, err := exec(w, "INSERT INTO t VALUES (2)"); err != nil {
+					return err
+				}
+				got, err := query(db, "SELECT count(*) FROM t")
+				if err != nil {
+					return err
+				}
+				want := 2
+				if at == "object created" {
+					want = 1
+				}
+				if starts != want || n != o.Head+uint64(want) || got[0] != strconv.Itoa(want) { //nolint:gosec // one or two
+					return fmt.Errorf("%d starts, txn %d, count %s; want %d, %d, %d", starts, n, got[0], want, o.Head+uint64(want), want) //nolint:gosec // one or two
+				}
+				return db.Exec("ROLLBACK")
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // Covers: requirement 12 under concurrency. Every commit adds one row, so a
 // read at transaction n holds exactly n - o.Head rows; readers check that
 // against the number Snapshot reports while writers commit.
@@ -188,6 +259,19 @@ func parkPhaseTwo(l *Leader, c *Conn) *gate {
 	return g
 }
 
+type failWALHeader struct {
+	vfs.File
+	failed bool
+}
+
+func (f *failWALHeader) ReadAt(p []byte, off int64) (int, error) {
+	if off == 0 && len(p) == walHeaderSize && !f.failed {
+		f.failed = true
+		return 0, io.ErrUnexpectedEOF
+	}
+	return f.File.ReadAt(p, off)
+}
+
 // Covers: requirement 12 with a second writer. SQLite releases the write
 // lock before it sends phase two, so a second writer can reach its commit
 // while the first is created and not yet published. It waits for that phase
@@ -197,16 +281,32 @@ func TestSnapshotSecondWriter(t *testing.T) {
 	_, _, o, l, w1 := setup(t)
 	w2, r := open(t, l), open(t, l)
 	p2 := parkPhaseTwo(l, w1)
+	defer p2.open()
+	var fault *failWALHeader
+	l.fault = func(file, op string, off int64, _ int) error {
+		if file == "wal" && op == "sync" && off == 0 && fault == nil && l.wal.writer.c == w2 {
+			w := l.wal.writer
+			fault = &failWALHeader{File: w.File}
+			w.File = fault
+		}
+		return nil
+	}
 	d1, d2 := make(chan error, 1), make(chan error, 1)
 	go func() { _, err := exec(w1, "INSERT INTO t VALUES (1)"); d1 <- err }()
 	<-p2.reached
+	// Failing before w2 claims the slot must not release w1's slot.
+	if _, err := exec(w2, "INSERT INTO t VALUES (2)"); !errors.Is(err, ErrNotCommitted) || fault == nil || !fault.failed {
+		t.Fatalf("expected a failed WAL header read, got %v", err)
+	}
 	held := newGate()
+	defer held.open()
 	l.afterUpload = held.wait
 	go func() { _, err := exec(w2, "INSERT INTO t VALUES (2)"); d2 <- err }()
 	// Without the wait the second create lands here, before the first's
 	// phase two.
 	select {
 	case <-held.reached:
+		t.Error("retry uploaded before the first writer completed phase two")
 	case <-time.After(300 * time.Millisecond):
 	}
 	p2.open()
@@ -332,7 +432,7 @@ func TestCommitWaitingForSnapshotStops(t *testing.T) {
 	}
 	waitUntil(func() bool { return l.snapshots == 1 })
 	go func() { _, err := exec(w, "INSERT INTO t VALUES (1)"); wrote <- err }()
-	waitUntil(func() bool { return l.uploading })
+	waitUntil(func() bool { return l.uploading != nil })
 	_ = l.stop(errors.New("test stop"))
 	close(resume)
 	if err := <-snap; err != nil {

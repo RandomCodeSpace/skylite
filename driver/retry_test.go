@@ -673,13 +673,13 @@ func TestQueryRowRaisesTheWatermark(t *testing.T) {
 	if calls := f.lastCalls(); calls[1].req.MinTxn != 77 {
 		t.Fatalf("second read min_txn %d; want 77, the txn of the first", calls[1].req.MinTxn)
 	}
-	// A done frame that does not come holds Close back only for drainWait.
+	// Without a snapshot header, an unverified read fails after drainWait.
 	gone := make(chan struct{})
 	slow := newFake(t, true, blockingRows(gone))
 	db = openDB(t, slow.config())
 	start := time.Now()
-	if err := db.QueryRow("SELECT id FROM books").Scan(&n); err != nil {
-		t.Fatal(err)
+	if err := db.QueryRow("SELECT id FROM books").Scan(&n); !errors.Is(err, context.Canceled) {
+		t.Fatalf("missing done: %v, want a cancelled drain", err)
 	}
 	if took := time.Since(start); took < drainWait || took > drainWait+2*time.Second {
 		t.Fatalf("QueryRow took %s; want about drainWait", took)
@@ -704,7 +704,7 @@ func TestPauseJitter(t *testing.T) {
 }
 
 // TestCloseDrainIsBounded checks that Close reads on for the done frame
-// only up to drainBytes: past them the watermark stays where it was.
+// only up to drainBytes: a legacy read past the bound must fail.
 func TestCloseDrainIsBounded(t *testing.T) {
 	big := strings.Repeat("x", 1<<10)
 	rows := make([][]any, 512) // 512 KiB, which arrives well within drainWait
@@ -716,8 +716,8 @@ func TestCloseDrainIsBounded(t *testing.T) {
 	var id int64
 	var title string
 	for range 2 {
-		if err := db.QueryRow("SELECT id, title FROM books").Scan(&id, &title); err != nil {
-			t.Fatal(err)
+		if err := db.QueryRow("SELECT id, title FROM books").Scan(&id, &title); !errors.Is(err, wire.ErrMalformed) {
+			t.Fatalf("read beyond drain limit: %v, want a failed scan", err)
 		}
 	}
 	if calls := f.lastCalls(); calls[1].req.MinTxn != 0 {
@@ -883,4 +883,61 @@ func TestLostBeginIsBegunAgain(t *testing.T) {
 	if !errors.Is(err, driver.ErrBadConn) || !errors.As(err, &se) || !se.NotExecuted || se.Code != CodeChannelLost || errors.Is(err, ErrOutcomeUnknown) || cn.IsValid() {
 		t.Fatalf("err %v, valid %t; want not executed, a bad connection", err, cn.IsValid())
 	}
+}
+
+// A saturated connector must leave the lock holder free to finish, and a
+// caller that times out in the local queue must never consume a sequence.
+func TestAutocommitBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const n = autocommitLimit
+		hold := make(chan struct{})
+		s := &script{}
+		cn := channelConn(t, s.rt(t, func(_ wire.Kind, req *wire.Request, ww *wire.Writer) error {
+			switch req.Op {
+			case wire.OpBegin:
+				return ww.Done(&wire.Done{Kind: wire.DoneBegin, Seq: req.Seq, TxnState: wire.TxnOpen, Txn: 1})
+			case wire.OpRollback:
+				return ww.Done(&wire.Done{Kind: wire.DoneRollback, Seq: req.Seq, TxnState: wire.TxnNone, Txn: 1})
+			}
+			if req.SQL != "DELETE FROM t" {
+				<-hold
+			}
+			return executed(ww, req, wire.TxnNone)
+		}))
+		other := func() *conn {
+			ch := *cn.ch
+			return &conn{c: cn.c, ch: &ch}
+		}
+		lock := other()
+		tx, err := lock.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, n)
+		for range n {
+			go func() {
+				_, err := other().ExecContext(t.Context(), "INSERT INTO t VALUES (1)", nil)
+				done <- err
+			}()
+		}
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err = cn.ExecContext(ctx, "DELETE FROM t", nil)
+		if !errors.Is(err, context.DeadlineExceeded) || cn.ch.seq != 0 || len(s.all()) != n+1 {
+			t.Errorf("queued request: err=%v seq=%d calls=%s", err, cn.ch.seq, s.kinds())
+		}
+		if err := tx.Rollback(); err != nil || len(s.all()) != n+2 || s.all()[n+1].req.Op != wire.OpRollback {
+			t.Errorf("rollback under load: %v, calls %s", err, s.kinds())
+		}
+		close(hold)
+		for range n {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := cn.ExecContext(t.Context(), "DELETE FROM t", nil); err != nil || cn.ch.seq != 1 {
+			t.Errorf("next write: err=%v seq=%d", err, cn.ch.seq)
+		}
+	})
 }

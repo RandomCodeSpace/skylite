@@ -157,11 +157,16 @@ class SkyliteStatement implements Statement, Exchange.Owner {
         long deadline = Retry.deadline(queryTimeout * 1000L);
         for (int attempt = 0;; ) {
             long ms = queryTimeout > 0 ? attempt == 0 ? queryTimeout * 1000L : Math.max(1, Retry.left(deadline)) : 0;
-            byte[] body = Request.query(sql, params, s.watermark(), ms);
+            long minTxn = s.watermark();
+            byte[] body = Request.query(sql, params, minTxn, ms);
             checkBody(body.length, conn.channel().bodyLimit());
             Exchange ex = Exchange.send(s, FrameReader.Kind.QUERY, body, (int) Math.ceilDiv(ms, 1000), this);
+            long snapshot = ex.checkQuerySnapshot(minTxn);
             switch (ex.next()) {
                 case Columns c -> {
+                    if (snapshot != 0) {
+                        s.raise(snapshot);
+                    }
                     return publish(new SkyliteResultSet(this, ex, c.columns(), maxRows, fetchSize));
                 }
                 case Done d -> {

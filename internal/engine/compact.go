@@ -216,6 +216,19 @@ func (k *compaction) group(ctx context.Context, g uint32) (format.GroupRef, erro
 				return bytes.Equal(got, obj), err
 			})
 		if err == nil && own {
+			// The immutable object now holds exactly these pages. Prime the
+			// same keys as basePage before installing the new manifest. A
+			// losing attempt's keys are never selected by its manifest.
+			if cache := k.r.cache; cache != nil && cache.budget > 0 {
+				for pg := g*h.GroupSize + 1; pg <= h.DBSize && len(pages) > 0; pg++ {
+					off, _, err := h.PageRange(pg)
+					if err != nil {
+						return format.GroupRef{}, err
+					}
+					cache.put(cacheKey(key, "", off), pages[:h.PageSize])
+					pages = pages[h.PageSize:]
+				}
+			}
 			return format.GroupRef{Txn: k.r.txn, Tag: tag}, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -258,7 +271,7 @@ func (k *compaction) pages(ctx context.Context, g uint32) ([]byte, error) {
 				byCommit[s.c] = r
 				runs = append(runs, r)
 			}
-			r.es, r.slots = append(r.es, s.e), append(r.slots, i)
+			r.es, r.slots = append(r.es, s.c.entries[s.i]), append(r.slots, i)
 		case s.base.Txn != 0:
 			base = s.base
 			baseSlots = append(baseSlots, i)
@@ -379,10 +392,12 @@ func retireCommit(ctx context.Context, st storage.Store, keys format.Keys, db fo
 func findGarbage(ctx context.Context, st storage.Store, keys format.Keys, o Office, limit int) ([]string, error) {
 	var out []string
 	var m format.Manifest
-	var mv, after string
-	for len(out) < limit {
-		page, err := st.List(ctx, keys.BasePrefix(o.DB), after, storage.MaxListLimit)
-		if err != nil || len(page) == 0 {
+	var mv string
+	if limit <= 0 {
+		return nil, nil
+	}
+	for page, err := range storage.ListPages(ctx, st, keys.BasePrefix(o.DB)) {
+		if err != nil {
 			return out, err
 		}
 		info, err := st.Head(ctx, keys.Manifest())
@@ -409,14 +424,10 @@ func findGarbage(ctx context.Context, st storage.Store, keys format.Keys, o Offi
 			}
 			if int64(g) >= int64(len(m.Groups)) || m.Groups[g] != (format.GroupRef{Txn: t, Tag: tag}) {
 				if out = append(out, e.Key); len(out) == limit {
-					break
+					return out, nil
 				}
 			}
 		}
-		if len(page) < storage.MaxListLimit {
-			break
-		}
-		after = page[len(page)-1].Key
 	}
 	return out, nil
 }
@@ -521,7 +532,7 @@ func (l *Leader) compactLocked() error {
 	if info.Version != a.version {
 		return l.stop(fmt.Errorf("%w: the manifest changed under the leader's own at %d", ErrFenced, a.m.Txn))
 	}
-	r := &Reader{st: l.st, keys: l.keys}
+	r := &Reader{st: l.st, keys: l.keys, cache: l.cfg.Cache}
 	r.reset(a, cs)
 	k := &compaction{st: l.st, keys: l.keys, a: a, r: r, retired: l.retiredThrough}
 	n, err := k.run(ctx)

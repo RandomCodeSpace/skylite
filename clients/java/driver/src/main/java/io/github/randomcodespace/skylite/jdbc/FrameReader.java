@@ -37,6 +37,17 @@ final class FrameReader {
         /** The next frame, or null after the terminal frame. */
         Frame next() throws java.sql.SQLException;
 
+        /** The transaction of the result when the caller stops at its row limit. */
+        long txnAtLimit() throws java.sql.SQLException;
+
+        static long terminalTxn(Frame frame) throws java.sql.SQLException {
+            return switch (frame) {
+                case Done d -> d.txn();
+                case Failure e -> throw Errors.map(e);
+                case null, default -> throw Errors.transport("incomplete response: no transaction at the row limit", null);
+            };
+        }
+
         @Override
         void close();
 
@@ -47,6 +58,11 @@ final class FrameReader {
                 @Override
                 public Frame next() {
                     return it.hasNext() ? it.next() : null;
+                }
+
+                @Override
+                public long txnAtLimit() throws java.sql.SQLException {
+                    return terminalTxn(frames.getLast());
                 }
 
                 @Override

@@ -8,14 +8,14 @@ status: current
 
 This guide runs one server on your machine, with its databases in a local directory and plain HTTP on `127.0.0.1`. That is for trying skylite out only: a local directory is as durable as the disk under it. For a real deployment, continue with [Azure Blob Storage](/docs/azure-blob/) and [Running in production](/docs/operations/).
 
-You need Linux or macOS, `curl` and `openssl`. The Go example needs Go 1.26 or later; the Java example needs Java 21 or later and Maven.
+You need Linux or macOS, `curl` and `openssl`. The Go example needs Go 1.26.12 or later. The Java example needs Java 21 or later and Maven.
 
 ## 1. Download and verify a release
 
 Each [release](https://github.com/RandomCodeSpace/skylite/releases) has a `tar.gz` archive for Linux and macOS on amd64 and arm64, a `SHA256SUMS` file, an SBOM for each archive, and a [Cosign](https://docs.sigstore.dev/) signature of `SHA256SUMS`. No container image is published.
 
 ```sh
-VERSION=0.0.7
+VERSION=0.0.8
 gh release download "v$VERSION" -R RandomCodeSpace/skylite \
   -p "skylite_${VERSION}_linux_amd64.tar.gz" -p 'SHA256SUMS*'
 ```
@@ -38,7 +38,7 @@ tar -xzf "skylite_${VERSION}_linux_amd64.tar.gz"
 ./skylite version
 ```
 
-With a Go toolchain you can instead run `go install github.com/RandomCodeSpace/skylite/cmd/skylite@v0.0.7`, or build from a clone with `make build`, which writes `bin/skylite`.
+With a Go toolchain you can instead run `go install github.com/RandomCodeSpace/skylite/cmd/skylite@v0.0.8`, or build from a clone with `make build`, which writes `bin/skylite`.
 
 ## 2. Make a signing key and a token
 
@@ -92,7 +92,7 @@ The answer is `{"done":{"txn":1,"epoch":1}}`. The server takes office for the ne
 The Go driver is the package `github.com/RandomCodeSpace/skylite/driver` in the main module:
 
 ```sh
-go get github.com/RandomCodeSpace/skylite@v0.0.7
+go get github.com/RandomCodeSpace/skylite@v0.0.8
 ```
 
 ```go
