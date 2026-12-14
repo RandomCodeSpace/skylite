@@ -131,13 +131,13 @@
         <dependency>
           <groupId>io.github.randomcodespace</groupId>
           <artifactId>skylite-jdbc</artifactId>
-          <version>0.0.0-SNAPSHOT</version>
+          <version>0.0.7</version>
           <scope>runtime</scope>
         </dependency>
         <dependency>
           <groupId>io.github.randomcodespace</groupId>
           <artifactId>skylite-hibernate</artifactId>
-          <version>0.0.0-SNAPSHOT</version>
+          <version>0.0.7</version>
           <scope>runtime</scope>
         </dependency>
       </dependencies>
