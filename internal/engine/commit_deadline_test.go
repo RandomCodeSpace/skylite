@@ -11,6 +11,7 @@ import (
 
 	"github.com/ncruces/go-sqlite3"
 
+	"github.com/RandomCodeSpace/skylite/internal/format"
 	"github.com/RandomCodeSpace/skylite/internal/storage"
 )
 
@@ -110,6 +111,33 @@ func TestCommitReplyAtDeadline(t *testing.T) {
 		}
 		if got := rows(t, durable(t, st.Store, keys, 0)); got != "1" {
 			t.Fatalf("durable table: %s", got)
+		}
+	})
+}
+
+// A commit of the largest size has time for a slow upload; a small one keeps
+// the 20 s of ADR 0005, requirement 14.
+func TestCommitBound(t *testing.T) {
+	for size, want := range map[int64]time.Duration{144: 20 * time.Second, commitRate: 21 * time.Second, format.MaxCommitSize: 276 * time.Second} {
+		if got := commitBound(size); got != want {
+			t.Errorf("%d bytes: %v, want %v", size, got, want)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		st, keys, o := newDatabase(t, 4096)
+		var left time.Duration
+		hs := newHangStore(st, func(call context.Context, op string) bool {
+			if op == "create" {
+				d, _ := call.Deadline()
+				left = time.Until(d)
+			}
+			return false
+		})
+		c := open(t, lead(t, commitHangStore{hs}, keys, o, testConfig()))
+		mustRun(t, c, "CREATE TABLE t(v)")
+		mustRun(t, c, "INSERT INTO t VALUES (zeroblob(9000000))")
+		if left != 22*time.Second {
+			t.Errorf("a commit of 9 MB has %v, want 22s", left)
 		}
 	})
 }

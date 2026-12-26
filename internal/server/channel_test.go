@@ -752,7 +752,7 @@ func TestTailBoundRefusal(t *testing.T) {
 }
 
 func TestWALBoundMaintenanceThenRetry(t *testing.T) {
-	e, _ := newChanEnv(t, func(e *env) { e.s.engine.WALBound = 64 << 10 })
+	e, _ := newChanEnv(t, func(e *env) { e.s.engine.WALBound, e.s.engine.MaxCommit = 64<<10, 128<<10 })
 	tok := e.open(t, "writer")
 	seq := int64(1)
 	e.post(t, "channel", "writer", ex(tok, seq, "CREATE TABLE t (a)"))
@@ -788,8 +788,8 @@ func TestWALBoundMaintenanceThenRetry(t *testing.T) {
 			t.Fatalf("seq %d: %d %v", seq, a.status, a.frames)
 		}
 	}
-	// A write larger than the bound by itself never commits; it may first
-	// meet the bound of the WAL as it is.
+	// A write larger than one commit never commits; it may first meet the
+	// bound of the WAL as it is.
 	for i := 0; ; i++ {
 		a := run("INSERT INTO t VALUES (randomblob(200000))")
 		if a.code() == "commit_failed" && a.err()["final"] == true && a.err()["not_executed"] == true {

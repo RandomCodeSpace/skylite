@@ -100,10 +100,11 @@ const (
 )
 
 // engineConfig is each leader's configuration. The tail bound is the
-// engine's largest; the cache and the temporary-file budget are outside the
+// engine's largest; the temporary-file budget holds the undo journal of one
+// statement that changes as many pages as the largest commit holds; the cache and the temporary-file budget are outside the
 // memory budget (ADR 0005 decision 9, "the budget is the bound").
 func engineConfig() engine.Config {
-	return engine.Config{WALBound: 64 << 20, TailBound: 1 << 15, MaxMemory: connCeiling, TempBudget: 256 << 20, Cache: engine.NewCache(64 << 20)}
+	return engine.Config{WALBound: 64 << 20, TailBound: 1 << 15, MaxMemory: connCeiling, TempBudget: 1 << 30, Cache: engine.NewCache(64 << 20)}
 }
 
 // Server serves the client protocol. Create it with New.

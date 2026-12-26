@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
+
+	"github.com/RandomCodeSpace/skylite/internal/format"
 )
 
 // waitMaintenance waits until no maintenance runs.
@@ -34,39 +36,51 @@ func startMaintenance(l *Leader) {
 	l.cmu.Unlock()
 }
 
-// Covers: Limits and size, "The local WAL bound is enforced while a
+// Covers: Limits and size, "The maximum transaction size is enforced while a
 // transaction's frames spill, including at the commit frame: the
 // transaction rolls back, nothing is uploaded, and the next transaction
-// works"; decision 10, "The local WAL bound is enforced while frames
-// spill".
-func TestWALBound(t *testing.T) {
+// works". No maintenance starts, so another connection's open read
+// transaction is untouched.
+func TestTransactionLimitWhileSpilling(t *testing.T) {
 	const big = "INSERT INTO t SELECT value, printf('%0900d', value) FROM generate_series(1, 200)"
-	// Measure the WAL a transaction needs, on a leader with room.
+	// Measure the commit object, on a leader with room.
 	st, keys, o := newDatabase(t, 1024)
-	l := lead(t, st, keys, o, testConfig())
-	c := open(t, l)
+	c := open(t, lead(t, st, keys, o, testConfig()))
 	mustRun(t, c, "CREATE TABLE t(k INTEGER PRIMARY KEY, v)")
-	mustRun(t, c, big)
-	l.cmu.Lock()
-	end := l.wal.end
-	l.cmu.Unlock()
+	txn := mustRun(t, c, big)
+	info, err := st.Store.Head(context.Background(), keys.Commit(o.DB, txn))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name  string
-		bound int64
+		limit int64
 		sql   string
 	}{
-		{"while spilling", end / 2, "PRAGMA cache_size=5; " + big},
-		{"at the commit frame", end - 1, big},
+		{"while spilling", info.Size / 2, "PRAGMA cache_size=5; " + big},
+		{"at the commit frame", info.Size - 1, big},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, keys, o := newDatabase(t, 1024)
 			cfg := testConfig()
-			cfg.WALBound = tc.bound
+			cfg.MaxCommit = tc.limit
 			l := lead(t, st, keys, o, cfg)
-			c := open(t, l)
+			c, reader := open(t, l), open(t, l)
 			mustRun(t, c, "CREATE TABLE t(k INTEGER PRIMARY KEY, v)")
+			if _, err := reader.Run(context.Background(), nil, func(db *sqlite3.Conn) error { return db.Exec("BEGIN; SELECT count(*) FROM t") }); err != nil {
+				t.Fatal(err)
+			}
 			st.resetCounts()
+			l.cmu.Lock()
+			most := l.wal.end + l.maxFrames()
+			l.cmu.Unlock()
+			l.fault = func(file, op string, off int64, n int) error {
+				if file == "wal" && op == "write" && off+int64(n) > most {
+					t.Errorf("a WAL write to %d, above %d", off+int64(n), most)
+				}
+				return nil
+			}
 			txn, err := c.Run(context.Background(), newID(), func(db *sqlite3.Conn) error {
 				err := db.Exec(tc.sql)
 				if !db.GetAutocommit() {
@@ -74,56 +88,118 @@ func TestWALBound(t *testing.T) {
 				}
 				return err
 			})
-			if txn != 0 || !errors.Is(err, ErrNotCommitted) {
-				t.Fatalf("over the bound: %d, %v", txn, err)
+			if txn != 0 || !errors.Is(err, ErrNotCommitted) || !errors.Is(err, ErrTooLarge) || errors.Is(err, ErrRetry) {
+				t.Fatalf("over the limit: %d, %v", txn, err)
 			}
 			if _, creates, _ := st.counts(); creates != 0 {
-				t.Fatalf("%d creates over the WAL bound", creates)
+				t.Fatalf("%d creates over the limit", creates)
 			}
-			waitMaintenance(t, l)
+			if err := l.Admits(); err != nil {
+				t.Fatalf("a transaction over the limit started maintenance: %v", err)
+			}
+			if _, err := reader.Run(context.Background(), nil, func(db *sqlite3.Conn) error {
+				if db.GetAutocommit() {
+					return errors.New("the read transaction was rolled back")
+				}
+				return db.Exec("SELECT count(*) FROM t; COMMIT")
+			}); err != nil {
+				t.Fatalf("the other connection's transaction: %v", err)
+			}
 			mustRun(t, c, "INSERT INTO t VALUES (1, 'next')")
 			if got := mustQuery(t, durable(t, st.Store, keys, 0), "SELECT count(*) FROM t"); got[0] != "1" {
 				t.Fatalf("durable rows %v", got)
 			}
 		})
 	}
-	// A transaction that alone passes the bound is too large. Behind another
-	// commit in the WAL it reaches the bound before it passes it alone, and
-	// then it cannot be told from one that fits once maintenance resets the
-	// WAL, so it is refused as retryable. Alone in the WAL, it is too large
-	// at once and starts no maintenance, so another connection's open read
-	// transaction is untouched.
-	st, keys, o = newDatabase(t, 1024)
-	cfg := testConfig()
-	cfg.WALBound = 64 << 10
-	l = lead(t, st, keys, o, cfg)
-	c, b := open(t, l), open(t, l)
-	mustRun(t, c, "CREATE TABLE t(v)")
-	if _, err := exec(c, "INSERT INTO t VALUES (zeroblob(200000))"); !errors.Is(err, ErrRetry) {
-		t.Fatalf("a transaction over the WAL bound: %v", err)
+}
+
+// SQLite writes the last page of a commit as a new frame, even if the
+// transaction spilled that page before. That frame does not count against
+// the limit.
+func TestTransactionLimitRewrittenPage(t *testing.T) {
+	run := func(limit int64) (int64, int64, error) {
+		st, keys, o := newDatabase(t, 4096)
+		cfg := testConfig()
+		cfg.MaxCommit = limit
+		l := lead(t, st, keys, o, cfg)
+		c := open(t, l)
+		mustRun(t, c, "CREATE TABLE t(v)")
+		for range 2 {
+			mustRun(t, c, "INSERT INTO t SELECT zeroblob(4000) FROM generate_series(1, 15)")
+		}
+		l.cmu.Lock()
+		start := l.wal.end
+		l.cmu.Unlock()
+		const update = "UPDATE t SET v = randomblob(4000);"
+		txn, err := exec(c, "PRAGMA cache_size=5; BEGIN;"+update+update+update+"COMMIT")
+		if err != nil {
+			return 0, 0, err
+		}
+		info, err := st.Store.Head(context.Background(), keys.Commit(o.DB, txn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.cmu.Lock()
+		defer l.cmu.Unlock()
+		return info.Size, (l.wal.end - start) / (l.ps + frameHeaderSize), nil
 	}
-	waitMaintenance(t, l)
-	if _, err := b.Run(context.Background(), nil, func(db *sqlite3.Conn) error { return db.Exec("BEGIN; SELECT count(*) FROM t") }); err != nil {
+	size, frames, err := run(0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := exec(c, "INSERT INTO t VALUES (zeroblob(200000))"); !errors.Is(err, ErrTooLarge) || !errors.Is(err, ErrNotCommitted) || errors.Is(err, ErrRetry) {
-		t.Fatalf("a transaction larger than the WAL bound: %v", err)
+	if pages := (size - format.CommitHeaderSize) / (4096 + 20); frames != pages+1 {
+		t.Fatalf("%d frames for %d pages: the test needs one page written twice", frames, pages)
 	}
-	l.cmu.Lock()
-	maintaining, closed := l.maintaining, l.admitClosed
-	l.cmu.Unlock()
-	if maintaining || closed {
-		t.Fatalf("a transaction too large for the WAL started maintenance: %v, %v", maintaining, closed)
+	if _, _, err := run(size); err != nil {
+		t.Fatalf("a commit object of exactly the limit: %v", err)
 	}
-	if _, err := b.Run(context.Background(), nil, func(db *sqlite3.Conn) error {
-		if db.GetAutocommit() {
-			return errors.New("the read transaction was rolled back")
+}
+
+// Covers: Limits and size, "A transaction may pass the local WAL bound; the
+// next one is refused and maintenance resets the WAL", and "A WAL that a
+// large transaction grew shrinks when it restarts".
+func TestWALBound(t *testing.T) {
+	const bound = 64 << 10
+	setup := func(t *testing.T) (*Leader, *Conn) {
+		st, keys, o := newDatabase(t, 1024)
+		cfg := testConfig()
+		cfg.WALBound = bound
+		l := lead(t, st, keys, o, cfg)
+		c := open(t, l)
+		mustRun(t, c, "CREATE TABLE t(v)")
+		return l, c
+	}
+	size := func(l *Leader) int64 {
+		fi, err := os.Stat(l.path + "-wal")
+		if err != nil {
+			t.Fatal(err)
 		}
-		return db.Exec("SELECT count(*) FROM t; COMMIT")
-	}); err != nil {
-		t.Fatalf("the other connection's transaction: %v", err)
+		return fi.Size()
 	}
-	mustRun(t, c, "INSERT INTO t VALUES (1)")
+	t.Run("next transaction", func(t *testing.T) {
+		l, c := setup(t)
+		mustRun(t, c, "INSERT INTO t VALUES (zeroblob(200000))")
+		if _, err := exec(c, "INSERT INTO t VALUES (1)"); !errors.Is(err, ErrRetry) || !errors.Is(err, ErrNotCommitted) {
+			t.Fatalf("a transaction that begins above the WAL bound: %v", err)
+		}
+		waitMaintenance(t, l)
+		if n := size(l); n != 0 {
+			t.Fatalf("the WAL holds %d bytes after maintenance", n)
+		}
+		mustRun(t, c, "INSERT INTO t VALUES (1)")
+	})
+	t.Run("restart", func(t *testing.T) {
+		l, c := setup(t)
+		// Over 1,000 pages, so the commit's own checkpoint copies the WAL.
+		mustRun(t, c, "INSERT INTO t VALUES (zeroblob(2000000))")
+		if n := size(l); n < 2000000 {
+			t.Fatalf("the WAL holds %d bytes after a large transaction", n)
+		}
+		mustRun(t, c, "INSERT INTO t VALUES (1)")
+		if n := size(l); n > bound {
+			t.Fatalf("the WAL holds %d bytes after it restarted, above %d", n, bound)
+		}
+	})
 }
 
 // Covers: Limits and size, "The WAL grows under a long reader on the
@@ -542,19 +618,13 @@ func TestTakeoverOverFullTail(t *testing.T) {
 // above the maximum commit size fails that way." The limit is lowered for
 // the default run; SKYLITE_SOAK=1 runs it at 1 GiB.
 func TestTransactionTooLarge(t *testing.T) {
-	limit, blob := int64(256<<10), "zeroblob(300000)"
+	cfg, limit, blob := testConfig(), int64(256<<10), "zeroblob(300000)"
 	if os.Getenv("SKYLITE_SOAK") == "" {
-		old := maxCommitSize
-		maxCommitSize = limit
-		t.Cleanup(func() { maxCommitSize = old })
+		cfg.MaxCommit = limit
 	} else {
-		limit, blob = maxCommitSize, "zeroblob(600000000)), (zeroblob(600000000)"
+		blob, cfg.MaxMemory = "zeroblob(600000000)), (zeroblob(600000000)", 4<<30
 	}
 	st, keys, o := newDatabase(t, 4096)
-	cfg := testConfig()
-	if os.Getenv("SKYLITE_SOAK") != "" {
-		cfg.WALBound, cfg.MaxMemory = 3*limit, 4<<30
-	}
 	l := lead(t, st, keys, o, cfg)
 	c := open(t, l)
 	mustRun(t, c, "CREATE TABLE t(v)")
@@ -644,15 +714,14 @@ func TestMaintenanceAfterCommitInSameRun(t *testing.T) {
 // itself: a commit object of exactly the maximum size commits and one byte
 // less refuses it; and the limit in use by default is the format's 1 GiB.
 func TestCommitSizeLimit(t *testing.T) {
-	if maxCommitSize != 1<<30 {
-		t.Fatalf("the commit size limit is %d, want 1 GiB", maxCommitSize)
-	}
-	old := maxCommitSize
-	t.Cleanup(func() { maxCommitSize = old })
 	try := func(limit int64) (int64, error) {
-		maxCommitSize = limit
 		st, keys, o := newDatabase(t, 4096)
-		l := lead(t, st, keys, o, testConfig())
+		cfg := testConfig()
+		cfg.MaxCommit = limit
+		l := lead(t, st, keys, o, cfg)
+		if limit == 0 && l.cfg.MaxCommit != 1<<30 {
+			t.Fatalf("the commit size limit is %d, want 1 GiB", l.cfg.MaxCommit)
+		}
 		c := open(t, l)
 		mustRun(t, c, "CREATE TABLE t(v)")
 		txn, err := exec(c, "INSERT INTO t VALUES (zeroblob(60000))")
@@ -665,7 +734,7 @@ func TestCommitSizeLimit(t *testing.T) {
 		}
 		return info.Size, nil
 	}
-	size, err := try(old)
+	size, err := try(0)
 	if err != nil {
 		t.Fatal(err)
 	}

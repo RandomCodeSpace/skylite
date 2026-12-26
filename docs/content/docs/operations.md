@@ -119,7 +119,7 @@ An issuer whose keys come through OIDC discovery has them fetched on the first r
 | `channel_lost` | 410 | The write channel ended, for example because its leader stopped. A write that was running may have committed. |
 | `commit_outcome_unknown` | final frame | Storage gave no definite answer within the commit budget. The server stops serving the affected database and a new leader must settle the outcome. |
 
-Once a write reaches its commit point, the leader has 20 seconds in total for object creation, retries and any read needed to resolve the outcome. A client timeout during this interval cannot cancel the commit. A lost response can mean that the write succeeded. Resolve the outcome before retrying.
+Once a write reaches its commit point, the leader has 20 seconds in total for object creation, retries and any read needed to resolve the outcome, and one second more for each full 4 MiB of the commit: 276 seconds at 1 GiB. If storage gives no answer in that time, the server stops serving the database until a leader takes office again. A client timeout during this interval cannot cancel the commit. A lost response can mean that the write succeeded. Resolve the outcome before retrying.
 
 To settle a write whose channel was lost, send `resolve` with the channel's token and the write's sequence number to the leader, or with a peer listener to any pod; the [Go driver](/docs/go-driver/#errors-and-retries) does this itself. The leader answers one of:
 
@@ -143,7 +143,7 @@ A `resolve` refused with `503` `behind`, or with any code in the first table, ca
 | `database_not_found` | 404 | No such database. Only a principal with a role on the name gets this answer. |
 | `needs_channel` | 409 | A `query` for a statement that is not a pure read. Send it on a write channel. |
 | `sql_error` | 400 or final frame | SQLite reported an error, such as a constraint violation; its codes are in `sqlite_code` and `sqlite_extended_code`. |
-| `commit_failed` | final frame | The commit definitely did not happen, for example because it was too large for one commit. |
+| `commit_failed` | final frame | The commit definitely did not happen, for example because it was too large for one commit (1 GiB). |
 | `timeout` | final frame | The statement reached its time limit (30 seconds) before committing. |
 | `request_too_large`, `result_too_large` | 413, final frame | The request or result passed its size limit. |
 | `database_exists` | 409 | `PUT` for a database that already exists. |
