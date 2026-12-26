@@ -11,6 +11,7 @@ import (
 
 	"github.com/ncruces/go-sqlite3"
 
+	"github.com/RandomCodeSpace/skylite/internal/format"
 	"github.com/RandomCodeSpace/skylite/internal/storage"
 )
 
@@ -112,4 +113,14 @@ func TestCommitReplyAtDeadline(t *testing.T) {
 			t.Fatalf("durable table: %s", got)
 		}
 	})
+}
+
+// A commit of the largest size has time for a slow upload; a small one keeps
+// the 20 s of ADR 0005, requirement 14.
+func TestCommitBound(t *testing.T) {
+	for size, want := range map[int64]time.Duration{144: 20 * time.Second, commitRate: 21 * time.Second, format.MaxCommitSize: 276 * time.Second} {
+		if got := commitBound(size); got != want {
+			t.Errorf("%d bytes: %v, want %v", size, got, want)
+		}
+	}
 }

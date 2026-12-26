@@ -519,20 +519,27 @@ func (l *Leader) walWrite(w *walFile, p []byte, off int64) error {
 	}
 	t.writer = w
 	switch {
-	case t.start >= 0 && walHeaderSize+end-t.start > l.cfg.WALBound:
-		// The transaction alone passes the bound. No maintenance would make
-		// room for it, so none starts and no other transaction is touched.
-		err := fmt.Errorf("%w: %w: the transaction alone passes the local WAL bound of %d bytes", ErrNotCommitted, ErrTooLarge, l.cfg.WALBound)
+	case t.start >= 0 && end-t.start > l.maxFrames():
+		// The transaction does not fit in a commit object. No maintenance
+		// would help, so none starts and no other transaction is touched.
+		err := fmt.Errorf("%w: %w: its pages do not fit in a commit object of %d bytes", ErrNotCommitted, ErrTooLarge, l.cfg.MaxCommit)
 		w.c.outcome = err
 		return err
-	case end > l.cfg.WALBound:
+	case t.start >= l.cfg.WALBound:
 		l.startMaintenance()
-		err := fmt.Errorf("%w: %w: the local WAL would pass its bound of %d bytes", ErrNotCommitted, ErrRetry, l.cfg.WALBound)
+		err := fmt.Errorf("%w: %w: the local WAL is at its bound of %d bytes", ErrNotCommitted, ErrRetry, l.cfg.WALBound)
 		w.c.outcome = err
 		return err
 	}
 	t.hwm = max(t.hwm, end)
 	return nil
+}
+
+// maxFrames is the size of the WAL frames of the largest commit.
+func (l *Leader) maxFrames() int64 {
+	one := format.CommitHeader{PageSize: uint32(l.ps), PageCount: 1} //nolint:gosec // a page size
+	page := one.Size() - format.CommitHeaderSize
+	return (l.cfg.MaxCommit - format.CommitHeaderSize) / page * (l.ps + frameHeaderSize)
 }
 
 func (w *walFile) Sync(flags vfs.SyncFlag) error {

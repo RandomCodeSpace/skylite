@@ -1379,7 +1379,7 @@ func (s *Server) failure(ctx context.Context, d *database, t *table, err error, 
 		log.LogAttrs(ctx, slog.LevelError, "write outcome unknown", slog.String("class", engineClass(err)))
 		return nil, wire.NewError(wire.CodeCommitOutcomeUnknown, "the commit's outcome is unknown; the server stopped serving the database; resolve the request")
 	case errors.Is(err, engine.ErrTooLarge):
-		return recorded(wire.NewError(wire.CodeCommitFailed, "the transaction is too large for one commit or for the leader's local WAL bound")), nil
+		return recorded(wire.NewError(wire.CodeCommitFailed, "the transaction is too large for one commit")), nil
 	case errors.Is(err, engine.ErrFenced):
 		return recorded(wire.NewError(wire.CodeCommitFailed, "the leader was fenced by another leader's epoch")), nil
 	case errors.Is(err, engine.ErrTailBound), errors.Is(err, engine.ErrRetry):
@@ -1408,6 +1408,12 @@ func (s *Server) failure(ctx context.Context, d *database, t *table, err error, 
 	return recorded(wire.NewError(wire.CodeInternal, "the write failed")), nil
 }
 
+// beginWrite starts a write transaction. SQLite decides at the BEGIN where
+// the undo journal of the transaction's statements lives: in a local file,
+// because one statement may change more pages than the connection's memory
+// holds. Sorts and temporary tables stay in memory (ADR 0007).
+const beginWrite = "PRAGMA temp_store = FILE; BEGIN IMMEDIATE; PRAGMA temp_store = MEMORY"
+
 // write runs inside a Run: BEGIN IMMEDIATE if begin, setting snap to the
 // head the transaction starts from; stmt of req, if not nil, with its frames
 // written to w; then COMMIT if commit. A failure after a BEGIN IMMEDIATE
@@ -1417,7 +1423,7 @@ func (s *Server) failure(ctx context.Context, d *database, t *table, err error, 
 func (s *Server) write(db *sqlite3.Conn, c *pconn, req *wire.Request, stmt *wire.Statement, begin, commit bool, w io.Writer, snap *uint64) (done *wire.Done, e *wire.Error, err error) {
 	ictx := db.GetInterrupt()
 	if begin {
-		if err := c.pc.Privileged(func(db *sqlite3.Conn) error { return db.Exec("BEGIN IMMEDIATE") }); err != nil {
+		if err := c.pc.Privileged(func(db *sqlite3.Conn) error { return db.Exec(beginWrite) }); err != nil {
 			return nil, nil, broken(err)
 		}
 		// No commit lands while this connection holds SQLite's write lock.

@@ -23,11 +23,6 @@ const (
 	walVersion      = 3007000
 )
 
-// maxCommitSize is format.MaxCommitSize.
-// shortcut: a variable so tests can reach the limit without a 1 GiB
-// transaction; the full-size test runs behind SKYLITE_SOAK.
-var maxCommitSize int64 = format.MaxCommitSize
-
 // capture is one transaction's frames, read back from the WAL at the sync
 // that ends its commit.
 type capture struct {
@@ -187,7 +182,16 @@ func (w *offsetWriter) Write(p []byte) (int, error) {
 
 // commitTimeout covers all attempts and resolving reads for an ordinary
 // commit (record 0005, requirement 14). It outlives a disconnected caller.
-const commitTimeout = 20 * time.Second
+// A large commit gets one more second for each commitRate bytes, so 1 GiB
+// has 276 s.
+const (
+	commitTimeout = 20 * time.Second
+	commitRate    = 4 << 20
+)
+
+func commitBound(size int64) time.Duration {
+	return commitTimeout + time.Duration(size/commitRate)*time.Second
+}
 
 // createOutcome is how a create resolved.
 type createOutcome int
@@ -231,8 +235,8 @@ func (l *Leader) commit(w *walFile, cp *capture) error {
 		DB: l.office.DB, PageSize: uint32(l.ps), Txn: l.head + 1, Epoch: l.office.Epoch, //nolint:gosec // a page size
 		DBSize: cp.size, PageCount: uint32(len(cp.pgnos)), CommitID: c.id, //nolint:gosec // at most the database size
 	}
-	if refuse == nil && h.Size() > maxCommitSize {
-		refuse = fmt.Errorf("%w: %w: a commit object of %d bytes, above %d", ErrNotCommitted, ErrTooLarge, h.Size(), maxCommitSize)
+	if refuse == nil && h.Size() > l.cfg.MaxCommit {
+		refuse = fmt.Errorf("%w: %w: a commit object of %d bytes, above %d", ErrNotCommitted, ErrTooLarge, h.Size(), l.cfg.MaxCommit)
 	}
 	if refuse == nil {
 		c.idUsed = true
@@ -275,7 +279,7 @@ func (l *Leader) commit(w *walFile, cp *capture) error {
 	l.cmu.Unlock()
 	// Only the leader's lifetime and the resolution bound apply from the
 	// commit point on. A late reply cannot resolve this commit in time.
-	deadline := time.Now().Add(commitTimeout)
+	deadline := time.Now().Add(commitBound(b.size))
 	ctx, cancel := context.WithDeadline(l.ctx, deadline)
 	defer cancel()
 	res, version, retired, err := l.create(ctx, b)

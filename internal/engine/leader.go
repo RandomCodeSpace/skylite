@@ -44,7 +44,7 @@ var (
 	// back under their bounds, and can be retried.
 	ErrRetry = errors.New("engine: writes are refused for now; retry")
 	// ErrTooLarge, with ErrNotCommitted, means the transaction does not fit
-	// in one commit object or in the local WAL bound.
+	// in one commit object.
 	ErrTooLarge = errors.New("engine: transaction too large")
 	// ErrTailBound, with ErrNotCommitted, means the log above the manifest
 	// is at the leader's tail bound. Reads and writes are refused until a
@@ -80,9 +80,14 @@ const (
 
 // Config sets a leader's local limits.
 type Config struct {
-	// WALBound is the largest the local WAL file may grow, in bytes. A
-	// write past it rolls its transaction back and starts maintenance.
+	// WALBound is the size of the local WAL, in bytes, from which no new
+	// transaction may write to it: its first write rolls it back and starts
+	// maintenance. A transaction that began below it may take the file past
+	// it, by the frames of one commit of MaxCommit bytes at most.
 	WALBound int64
+	// MaxCommit is the largest commit object, in bytes, and so the largest
+	// transaction; format.MaxCommitSize if 0.
+	MaxCommit int64
 	// TailBound is how many commits, epoch bumps included, the log may
 	// hold above the manifest's transaction number, at most 32,768. Once it
 	// holds that many, or 2,097,152 page entries, commits are refused and
@@ -243,9 +248,10 @@ type walState struct {
 // since, the log tail up to office.Head; never the database's pages.
 func Lead(ctx context.Context, st storage.Store, keys format.Keys, dir string, office Office, cfg Config) (*Leader, error) {
 	if cfg.WALBound <= 0 || cfg.TailBound == 0 || cfg.TailBound > uint64(maxTail/2) || cfg.MaxMemory <= 0 || cfg.TempBudget <= 0 || cfg.Cache == nil || //nolint:gosec // maxTail is a small positive constant
-		cfg.CompactBytes < 0 || cfg.CompactInterval < 0 || cfg.Grace < 0 {
-		return nil, fmt.Errorf("engine: Config needs a WAL bound, a tail bound from 1 to %d, a memory ceiling, a temporary-file budget and a cache, and no negative compaction setting", maxTail/2)
+		cfg.MaxCommit < 0 || cfg.MaxCommit > format.MaxCommitSize || cfg.CompactBytes < 0 || cfg.CompactInterval < 0 || cfg.Grace < 0 {
+		return nil, fmt.Errorf("engine: Config needs a WAL bound, a tail bound from 1 to %d, a memory ceiling, a temporary-file budget and a cache, a commit size of at most %d, and no negative setting", maxTail/2, format.MaxCommitSize)
 	}
+	cfg.MaxCommit = cmp.Or(cfg.MaxCommit, format.MaxCommitSize)
 	tmpl, err := openTail(ctx, st, keys, cfg.Cache, office)
 	if err != nil {
 		return nil, err
@@ -748,6 +754,10 @@ func (c *Conn) setup() error {
 	}
 	if s, err := c.pragma("synchronous"); err != nil || s != "2" {
 		return errors.Join(fmt.Errorf("engine: synchronous is %q, want FULL", s), err)
+	}
+	// A WAL that one large transaction grew shrinks again when it restarts.
+	if err := c.db.Exec(fmt.Sprintf("PRAGMA journal_size_limit=%d", c.l.cfg.WALBound)); err != nil {
+		return err
 	}
 	if err := c.db.BusyTimeout(busyTimeout); err != nil {
 		return err
