@@ -46,7 +46,9 @@ const (
 const (
 	// hopSlack is how long past a forwarded request's budget the forwarding
 	// pod waits for the answer, besides the response deadline: the engine's
-	// bound R on a commit's outcome, 20 s at its default (ADR 0005 decision 7).
+	// bound R on the outcome of a commit below 4 MiB (ADR 0005 decision 7).
+	// A larger one may take longer; the client then sends the request again
+	// and gets the recorded outcome.
 	hopSlack = 20 * time.Second
 	// maxLeaderRecord bounds a leader record's read.
 	maxLeaderRecord = 4096

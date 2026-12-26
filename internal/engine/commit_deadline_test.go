@@ -123,4 +123,21 @@ func TestCommitBound(t *testing.T) {
 			t.Errorf("%d bytes: %v, want %v", size, got, want)
 		}
 	}
+	synctest.Test(t, func(t *testing.T) {
+		st, keys, o := newDatabase(t, 4096)
+		var left time.Duration
+		hs := newHangStore(st, func(call context.Context, op string) bool {
+			if op == "create" {
+				d, _ := call.Deadline()
+				left = time.Until(d)
+			}
+			return false
+		})
+		c := open(t, lead(t, commitHangStore{hs}, keys, o, testConfig()))
+		mustRun(t, c, "CREATE TABLE t(v)")
+		mustRun(t, c, "INSERT INTO t VALUES (zeroblob(9000000))")
+		if left != 22*time.Second {
+			t.Errorf("a commit of 9 MB has %v, want 22s", left)
+		}
+	})
 }

@@ -535,11 +535,14 @@ func (l *Leader) walWrite(w *walFile, p []byte, off int64) error {
 	return nil
 }
 
-// maxFrames is the size of the WAL frames of the largest commit.
+// maxFrames is the size of the WAL frames of the largest commit. SQLite
+// writes a page that it spilled again in place, but the last page of a
+// commit always as a new frame: one frame more than pages. The commit checks
+// the exact size of the object.
 func (l *Leader) maxFrames() int64 {
 	one := format.CommitHeader{PageSize: uint32(l.ps), PageCount: 1} //nolint:gosec // a page size
 	page := one.Size() - format.CommitHeaderSize
-	return (l.cfg.MaxCommit - format.CommitHeaderSize) / page * (l.ps + frameHeaderSize)
+	return ((l.cfg.MaxCommit-format.CommitHeaderSize)/page + 1) * (l.ps + frameHeaderSize)
 }
 
 func (w *walFile) Sync(flags vfs.SyncFlag) error {

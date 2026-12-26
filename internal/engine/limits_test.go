@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
+
+	"github.com/RandomCodeSpace/skylite/internal/format"
 )
 
 // waitMaintenance waits until no maintenance runs.
@@ -70,6 +72,15 @@ func TestTransactionLimitWhileSpilling(t *testing.T) {
 				t.Fatal(err)
 			}
 			st.resetCounts()
+			l.cmu.Lock()
+			most := l.wal.end + l.maxFrames()
+			l.cmu.Unlock()
+			l.fault = func(file, op string, off int64, n int) error {
+				if file == "wal" && op == "write" && off+int64(n) > most {
+					t.Errorf("a WAL write to %d, above %d", off+int64(n), most)
+				}
+				return nil
+			}
 			txn, err := c.Run(context.Background(), newID(), func(db *sqlite3.Conn) error {
 				err := db.Exec(tc.sql)
 				if !db.GetAutocommit() {
@@ -99,6 +110,48 @@ func TestTransactionLimitWhileSpilling(t *testing.T) {
 				t.Fatalf("durable rows %v", got)
 			}
 		})
+	}
+}
+
+// SQLite writes the last page of a commit as a new frame, even if the
+// transaction spilled that page before. That frame does not count against
+// the limit.
+func TestTransactionLimitRewrittenPage(t *testing.T) {
+	run := func(limit int64) (int64, int64, error) {
+		st, keys, o := newDatabase(t, 4096)
+		cfg := testConfig()
+		cfg.MaxCommit = limit
+		l := lead(t, st, keys, o, cfg)
+		c := open(t, l)
+		mustRun(t, c, "CREATE TABLE t(v)")
+		for range 2 {
+			mustRun(t, c, "INSERT INTO t SELECT zeroblob(4000) FROM generate_series(1, 15)")
+		}
+		l.cmu.Lock()
+		start := l.wal.end
+		l.cmu.Unlock()
+		const update = "UPDATE t SET v = randomblob(4000);"
+		txn, err := exec(c, "PRAGMA cache_size=5; BEGIN;"+update+update+update+"COMMIT")
+		if err != nil {
+			return 0, 0, err
+		}
+		info, err := st.Store.Head(context.Background(), keys.Commit(o.DB, txn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.cmu.Lock()
+		defer l.cmu.Unlock()
+		return info.Size, (l.wal.end - start) / (l.ps + frameHeaderSize), nil
+	}
+	size, frames, err := run(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages := (size - format.CommitHeaderSize) / (4096 + 20); frames != pages+1 {
+		t.Fatalf("%d frames for %d pages: the test needs one page written twice", frames, pages)
+	}
+	if _, _, err := run(size); err != nil {
+		t.Fatalf("a commit object of exactly the limit: %v", err)
 	}
 }
 

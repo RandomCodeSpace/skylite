@@ -247,7 +247,7 @@ type walState struct {
 // and, unless office's takeover read it and the manifest has not changed
 // since, the log tail up to office.Head; never the database's pages.
 func Lead(ctx context.Context, st storage.Store, keys format.Keys, dir string, office Office, cfg Config) (*Leader, error) {
-	if cfg.WALBound <= 0 || cfg.TailBound == 0 || cfg.TailBound > uint64(maxTail/2) || cfg.MaxMemory <= 0 || cfg.TempBudget <= 0 || cfg.Cache == nil || //nolint:gosec // maxTail is a small positive constant
+	if cfg.WALBound <= walHeaderSize || cfg.TailBound == 0 || cfg.TailBound > uint64(maxTail/2) || cfg.MaxMemory <= 0 || cfg.TempBudget <= 0 || cfg.Cache == nil || //nolint:gosec // maxTail is a small positive constant
 		cfg.MaxCommit < 0 || cfg.MaxCommit > format.MaxCommitSize || cfg.CompactBytes < 0 || cfg.CompactInterval < 0 || cfg.Grace < 0 {
 		return nil, fmt.Errorf("engine: Config needs a WAL bound, a tail bound from 1 to %d, a memory ceiling, a temporary-file budget and a cache, a commit size of at most %d, and no negative setting", maxTail/2, format.MaxCommitSize)
 	}
